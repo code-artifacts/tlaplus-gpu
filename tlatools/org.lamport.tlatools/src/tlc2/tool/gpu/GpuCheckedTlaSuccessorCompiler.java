@@ -1,6 +1,7 @@
 package tlc2.tool.gpu;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +19,8 @@ import tla2sany.semantic.SymbolNode;
 import tla2sany.semantic.SubstInNode;
 import tlc2.tool.Action;
 import tlc2.tool.BuiltInOPs;
+import tlc2.tool.EvalControl;
+import tlc2.tool.IContextEnumerator;
 import tlc2.tool.ITool;
 import tlc2.tool.TLCState;
 import tlc2.tool.ToolGlobals;
@@ -149,6 +152,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         final List<GpuCheckedTlaIR> labels = new ArrayList<GpuCheckedTlaIR>();
         long weakFairMask = 0L;
         long provenFalseActions = 0L;
+        NextActionCoverage coverage = null;
         try {
             for (int checker = 0; checker < checkerCount; checker++) {
                 final OrderOfSolution solution = liveCheck.getChecker(checker)
@@ -159,10 +163,15 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                     if (action == null) return;
                     if (action.kind() == Kind.WEAK_FAIR
                             && !isWholeNextAction(tool, action.body())) {
-                        if (DEBUG) {
-                            System.out.println("GPU weak-fairness label is not the model's complete Next relation");
+                        if (coverage == null) {
+                            coverage = new NextActionCoverage(tool, vars);
                         }
-                        return;
+                        if (!coverage.includes(action.body(), action.context())) {
+                            if (DEBUG) {
+                                System.out.println("GPU weak-fairness action is not provably covered by Next");
+                            }
+                            return;
+                        }
                     }
                     labels.add(GpuCheckedTlaIRCompiler.compileLivenessAction(
                             tool, vars, action.context(), action.body(),
@@ -321,14 +330,21 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             return;
         case ENABLED:
             if (descriptor.subscript() != null) {
-                if (!descriptor.isBoxAction()) {
-                    throw unsupported(
-                            "compact liveness does not yet lower ENABLED <<A>>_v");
+                if (descriptor.isBoxAction()) {
+                    builder.addLivenessStateExpression(
+                            GpuCheckedTlaIRCompiler.compileBooleanConstant(
+                                    variableNames(vars),
+                                    !descriptor.isNegated()));
+                } else {
+                    final GpuCheckedTlaSuccessorCompiler relationCompiler =
+                            new GpuCheckedTlaSuccessorCompiler(tool,
+                                    descriptor.context(), vars, builder);
+                    builder.addLivenessStateRelation(
+                            relationCompiler.compileNonStutteringRelation(
+                                    descriptor.body(), descriptor.subscript(),
+                                    descriptor.context()),
+                            descriptor.isNegated());
                 }
-                builder.addLivenessStateExpression(
-                        GpuCheckedTlaIRCompiler.compileBooleanConstant(
-                                variableNames(vars),
-                                !descriptor.isNegated()));
                 return;
             }
             final GpuCheckedTlaSuccessorCompiler compiler =
@@ -436,6 +452,117 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         return node;
     }
 
+    /**
+     * Enabled masks can be accumulated from Next edges only when every fair
+     * action is a subrelation of Next. This is a startup-only sufficient proof:
+     * specialize finite existential alternatives and compare their value IR.
+     * A guard may narrow the fair action; never discard a guard in Next.
+     */
+    private static final class NextActionCoverage {
+        private final GpuCheckedTlaSuccessorCompiler compiler;
+        private final List<GpuCheckedTlaIR> alternatives =
+                new ArrayList<GpuCheckedTlaIR>();
+        private int remaining = 4096;
+
+        private NextActionCoverage(final ITool tool, final OpDeclNode[] vars) {
+            compiler = new GpuCheckedTlaSuccessorCompiler(tool, Context.Empty, vars);
+            final Action next = tool.getNextStateSpec();
+            if (next != null) collect(next.pred, next.con);
+        }
+
+        private Atom unwrap(final SemanticNode input, final Context context) {
+            SemanticNode node = input;
+            Context lexicalContext = context;
+            while (true) {
+                if (--remaining < 0) throw unsupported("fairness coverage exceeds the startup proof limit");
+                if (node.getKind() == ASTConstants.SubstInKind) {
+                    final SubstInNode subst = (SubstInNode) node;
+                    lexicalContext = GpuCheckedTlaIRCompiler.withSubstitutions(
+                            lexicalContext, subst.getSubsts());
+                    node = subst.getBody();
+                } else if (node.getKind() == ASTConstants.APSubstInKind) {
+                    final APSubstInNode subst = (APSubstInNode) node;
+                    lexicalContext = GpuCheckedTlaIRCompiler.withSubstitutions(
+                            lexicalContext, subst.getSubsts());
+                    node = subst.getBody();
+                } else if (node.getKind() == ASTConstants.LetInKind) {
+                    node = ((LetInNode) node).getBody();
+                } else if (node.getKind() == ASTConstants.OpApplKind) {
+                    final OpApplNode appl = (OpApplNode) node;
+                    final SymbolNode op = appl.getOperator();
+                    if (op.getKind() == ASTConstants.UserDefinedOpKind
+                            && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
+                        final OpDefNode def = (OpDefNode) op;
+                        lexicalContext = compiler.tool.getOpContext(def,
+                                appl.getArgs(), lexicalContext, true);
+                        node = def.getBody();
+                    } else if (BuiltInOPs.getOpCode(op.getName()) == OPCODE_nop) {
+                        node = appl.getArgs()[0];
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            return new Atom(node, lexicalContext);
+        }
+
+        private void collect(final SemanticNode input, final Context context) {
+            final Atom atom = unwrap(input, context);
+            try {
+                alternatives.add(GpuCheckedTlaIRCompiler.compileLivenessAction(
+                        compiler.tool, compiler.vars, atom.context, atom.node, null, false));
+            } catch (UnsupportedOperationException unsupported) {
+                // An unsupported union can still have supported alternatives.
+            }
+            if (atom.node.getKind() != ASTConstants.OpApplKind) return;
+            final OpApplNode appl = (OpApplNode) atom.node;
+            final int opcode = BuiltInOPs.getOpCode(appl.getOperator().getName());
+            if (opcode == OPCODE_lor || opcode == OPCODE_dl) {
+                for (ExprOrOpArgNode arg : appl.getArgs()) collect(arg, atom.context);
+            } else if (opcode == OPCODE_be) {
+                for (SemanticNode bound : appl.getBdedQuantBounds()) {
+                    if (compiler.dynamicDomain(bound, atom.context)) return;
+                }
+                final IContextEnumerator contexts = compiler.tool.contexts(appl,
+                        atom.context, TLCState.Empty, TLCState.Empty, EvalControl.Clear);
+                Context binding;
+                while ((binding = contexts.nextElement()) != null) {
+                    collect(appl.getArgs()[0], binding);
+                }
+            }
+        }
+
+        private boolean includes(final SemanticNode input, final Context context) {
+            final Atom atom = unwrap(input, context);
+            try {
+                final GpuCheckedTlaIR candidate = GpuCheckedTlaIRCompiler.compileLivenessAction(
+                        compiler.tool, compiler.vars, atom.context, atom.node, null, false);
+                for (GpuCheckedTlaIR alternative : alternatives) {
+                    if (Arrays.equals(candidate.program(), alternative.program())
+                            && Arrays.equals(candidate.constantHeap(), alternative.constantHeap())) return true;
+                }
+            } catch (UnsupportedOperationException unsupported) {
+                // Try a covered conjunct instead of assuming this relation is included.
+            }
+            if (atom.node.getKind() != ASTConstants.OpApplKind) return false;
+            final OpApplNode appl = (OpApplNode) atom.node;
+            final int opcode = BuiltInOPs.getOpCode(appl.getOperator().getName());
+            if (opcode == OPCODE_land || opcode == OPCODE_cl) {
+                for (ExprOrOpArgNode arg : appl.getArgs()) {
+                    if (includes(arg, atom.context)) return true;
+                }
+            } else if (opcode == OPCODE_lor || opcode == OPCODE_dl) {
+                for (ExprOrOpArgNode arg : appl.getArgs()) {
+                    if (!includes(arg, atom.context)) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
     public static GpuCheckedTlaSuccessorIR compile(final ITool tool, final Context context, final OpDeclNode[] vars,
             final SemanticNode nextPredicate) {
         final GpuCheckedTlaSuccessorCompiler compiler = new GpuCheckedTlaSuccessorCompiler(tool, context, vars);
@@ -511,6 +638,19 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             builder.endBranch(branchIndex);
         }
         return builder.addBasicRelation(firstBranch, builder.branchCount() - firstBranch);
+    }
+
+    private int compileNonStutteringRelation(final SemanticNode action,
+            final SemanticNode subscript, final Context lexicalContext) {
+        if (containsComposition(action, lexicalContext)) {
+            throw unsupported("ENABLED <<A>>_v around composition requires a final-state filter");
+        }
+        final List<BranchPlan> branches = expandPredicate(action, lexicalContext,
+                singletonPlan(new BranchPlan()));
+        for (BranchPlan branch : branches) {
+            branch.changedTargets.add(new Atom(subscript, lexicalContext));
+        }
+        return compileBasicRelation(branches);
     }
 
     private static List<BranchPlan> singletonPlan(final BranchPlan plan) {

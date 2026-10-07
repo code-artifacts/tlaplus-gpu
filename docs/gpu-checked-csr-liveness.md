@@ -81,6 +81,36 @@ result. Total generated/distinct states should remain 18,000,002 / 4,504,500.
 These optimizations target graph materialization and temporal checking time;
 their full-scale speedup must be measured on a CUDA-capable machine.
 
+## Per-process weak fairness
+
+Checked-auto also accepts weak-fairness actions that are provably subrelations
+of `Next`, such as Dijkstra's `WF_vars(proc(p))`. A startup-only coverage proof
+specializes static finite existential bindings and traverses action unions.
+It compares the resulting action programs and constant heaps. A guard can
+narrow a fair action, but guards in `Next` are never discarded. Unproved
+coverage or exhaustion of the proof's 4096-step limit retains host checking.
+Bindings with runtime domains are not enumerated by this proof.
+
+Once covered, each fairness-enabled bit is the OR of that action's
+non-stuttering labels over all generated outgoing edges, before visited
+deduplication. This reuses the existing native fairness-mask finalization and
+compact CSR; the CPU need not re-enumerate `Next` or evaluate `ENABLED` for each
+edge. Tableau state labels of the form `ENABLED <<A>>_v` use the existing
+relation-existence executor with an explicit changed-subscript filter. Action
+composition in this form still falls back to host evaluation.
+
+The original three-process Dijkstra `MC.cfg` now compiles with nine action
+label bits, all weak-fairness bits, and `supportsCompactLiveness=true`.
+These bits follow TLC's checker layouts and may include the same action in
+more than one temporal branch. With the direct and GPU-trim settings above,
+Dijkstra uses the same shared CSR and trim selection as CoffeeCan. Neither
+native library nor the historical legacy-fast implementation was changed.
+
+CoffeeCan keeps the whole-`Next` fairness fast path, so it does not run the
+additional coverage proof. Its compiled CoffeeCan32 IR, including all action
+and state-label layouts, is unchanged by this extension.
+No new full-state or per-branch graph materialization was added.
+
 ## Verification
 
 `GpuDirectLiveCheckTest` checks fairness, prefix reachability, promises, sparse
@@ -89,6 +119,21 @@ full-product transitive-closure oracle. `GpuCsrCoffeeCanIntegrationTest` compare
 all five actual CoffeeCan32 branches with standard TLC LiveCheck and verifies
 that direct checking leaves the DiskGraphs unmaterialized.
 
+`GpuCheckedFairnessCoverageTest` exercises guarded action instances, finite
+existential bindings, covered and uncovered unions, mismatched parameter
+bindings and non-stuttering enabled labels. `GpuCheckedDijkstraTest` checks
+compact compilation with the original three-process configuration.
+`GpuCsrDijkstraIntegrationTest` uses a two-process CPU reference: 660 vertices,
+1320 ordinary edges and two temporal branches. It compares edge-derived
+enabled/taken masks with TLC's original action evaluation, verifies agreement
+with standard LiveCheck and asserts that direct checking leaves every
+DiskGraph empty. Java state collections in these integration tests are
+reference fixtures only and are not part of the production GPU path.
+
+The packaged JAR passed 36 focused tests after this extension. These checks
+used CPU trimming because this environment could not connect to an NVIDIA
+driver; native GPU execution and runtime improvements require a device rerun.
+
 `GpuCsrEdgePipelineTest` covers the native callback's header validator with
 literal v2 and v3 wire packets, including the v3 fairness section, and rejects
 unknown versions, corrupt magic, truncated headers and incorrect capacities.
@@ -96,8 +141,8 @@ unknown versions, corrupt magic, truncated headers and incorrect capacities.
 ## Java rebuild
 
 Ant's `dist` target only packages existing class files; it does not compile
-changed Java sources. To repair a stale pipeline reader when the other checked
-classes are already current, compile the CSR callback before packaging. Use an
+changed Java sources. When the other checked classes are already current,
+compile the CSR callback and successor compiler before packaging. Use an
 isolated output directory because this checkout's `class/module-info.class`
 belongs to a bundled dependency and interferes with javac's module detection.
 This is a scoped rebuild, not a full source build.
@@ -106,14 +151,16 @@ This is a scoped rebuild, not a full source build.
 cd /root/tlaplus-gpu/tlatools/org.lamport.tlatools
 csr_build_dir=$(mktemp -d /tmp/tlc-csr-header-build.XXXXXX)
 /usr/local/jdk/jdk-12/bin/javac --release 11 -cp class -sourcepath '' \
-  -d "$csr_build_dir" src/tlc2/tool/gpu/GpuCsrEdgePipeline.java
+  -d "$csr_build_dir" src/tlc2/tool/gpu/GpuCsrEdgePipeline.java \
+  src/tlc2/tool/gpu/GpuCheckedTlaSuccessorCompiler.java
 cp "$csr_build_dir"/tlc2/tool/gpu/GpuCsrEdgePipeline*.class class/tlc2/tool/gpu/
+cp "$csr_build_dir"/tlc2/tool/gpu/GpuCheckedTlaSuccessorCompiler*.class class/tlc2/tool/gpu/
 /usr/local/jdk/jdk-12/bin/java \
   -Dant.home=/root/tlaplus-gpu/apache-ant-1.10.14 \
   -cp /root/tlaplus-gpu/apache-ant-1.10.14/lib/ant-launcher.jar \
   org.apache.tools.ant.launch.Launcher -f customBuild.xml \
-  -Dnoclean=true -DBuild-Rev=245cad4 \
-  -Dgit.shortRevision=245cad4-checked-csr dist
+  -Dnoclean=true -DBuild-Rev=1cfc92e \
+  -Dgit.shortRevision=1cfc92e-checked-dijkstra-csr dist
 ```
 
 Run the header regression test with `dist/tla2tools.jar` on the classpath
