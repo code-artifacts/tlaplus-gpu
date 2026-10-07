@@ -44,6 +44,23 @@ public class LNAction extends LiveExprNode {
 		this.con = con;
 	}
 
+	/** Exposes the action atom to optional compiled execution backends. */
+	public final ExprNode getBody() {
+		return body;
+	}
+
+	public final ExprNode getSubscript() {
+		return subscript;
+	}
+
+	public final Context getContext() {
+		return con;
+	}
+
+	public final boolean isBoxAction() {
+		return isBox;
+	}
+
 	public final int getTag() {
 		return this.tag;
 	}

@@ -6,6 +6,7 @@
 package tlc2.tool.liveness;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -49,6 +50,16 @@ public class LiveCheck implements ILiveCheck {
 	private final String metadir;
 	private final IBucketStatistics outDegreeGraphStats;
 	private final ILiveChecker[] checker;
+	private final OrderOfSolution[] solutions;
+	private GpuOffHeapCsrGraph gpuCsrGraph;
+	private volatile boolean gpuCsrMaterialized;
+	private volatile boolean gpuCsrDirectChecked;
+	private long gpuProvenFalseActionLabels;
+
+	@Override
+	public void setGpuProvenFalseActionLabels(final long labels) {
+		gpuProvenFalseActionLabels = labels;
+	}
 	
 	public LiveCheck(ITool tool, String mdir, IBucketStatistics bucketStatistics) throws IOException {
 		this(tool, Liveness.processLiveness(tool), mdir, bucketStatistics, new NoopStateWriter());
@@ -65,15 +76,16 @@ public class LiveCheck implements ILiveCheck {
 	public LiveCheck(ITool tool, OrderOfSolution[] solutions, String mdir, IBucketStatistics bucketStatistics, IStateWriter stateWriter) throws IOException {
 		metadir = mdir;
 		outDegreeGraphStats = bucketStatistics;
-		checker = new ILiveChecker[solutions.length];
-		for (int soln = 0; soln < solutions.length; soln++) {
+		this.solutions = solutions.clone();
+		checker = new ILiveChecker[this.solutions.length];
+		for (int soln = 0; soln < this.solutions.length; soln++) {
 			final ILivenessStateWriter writer = stateWriter.isNoop() || !stateWriter.isDot()
 					? new NoopLivenessStateWriter()
 					: new DotLivenessStateWriter(stateWriter);
-			if (!solutions[soln].hasTableau()) {
-				checker[soln] = new LiveChecker(solutions[soln], soln, bucketStatistics, writer);
+			if (!this.solutions[soln].hasTableau()) {
+				checker[soln] = new LiveChecker(this.solutions[soln], soln, bucketStatistics, writer);
 			} else {
-				checker[soln] = new TableauLiveChecker(solutions[soln], soln, bucketStatistics, writer);
+				checker[soln] = new TableauLiveChecker(this.solutions[soln], soln, bucketStatistics, writer);
 			}
 		}
 	}
@@ -136,6 +148,463 @@ public class LiveCheck implements ILiveCheck {
 //									.stream().map(Object::toString).collect(java.util.stream.Collectors.joining()))));
 		}
 	}
+
+	@Override
+	public void addNextStates(final ITool tool, final TLCState[] sources,
+			final SetOfStates[] nextStates) throws IOException {
+		if (sources == null || nextStates == null
+				|| sources.length != nextStates.length) {
+			throw new IllegalArgumentException("mismatched liveness edge batch");
+		}
+		final int batchSize = Math.max(1,
+				Integer.getInteger("tlc.gpu.checked.live.batch.sources", 1024));
+		for (int checkerIndex = 0; checkerIndex < checker.length;
+				checkerIndex++) {
+			final ILiveChecker check = checker[checkerIndex];
+			final OrderOfSolution oos = check.getSolution();
+			final int alen = oos.getCheckAction().length;
+			for (int first = 0; first < sources.length; first += batchSize) {
+				final int count = Math.min(batchSize, sources.length - first);
+				final TLCState[] sourceBatch = new TLCState[count];
+				final long[] fingerprintBatch = new long[count];
+				final SetOfStates[] successorBatch = new SetOfStates[count];
+				final BitVector[] actionBatch = new BitVector[count];
+				final boolean[][] stateBatch = new boolean[count][];
+				for (int index = 0; index < count; index++) {
+					final TLCState source = sources[first + index];
+					final SetOfStates successors = nextStates[first + index];
+					final BitVector actionResults = new BitVector(
+							alen * successors.size());
+					for (int successor = 0; successor < successors.size();
+							successor++) {
+						oos.checkAction(tool, source, successors.next(),
+								actionResults, alen * successor);
+					}
+					successors.resetNext();
+					sourceBatch[index] = source;
+					fingerprintBatch[index] = source.fingerPrint();
+					successorBatch[index] = successors;
+					actionBatch[index] = actionResults;
+					stateBatch[index] = oos.checkState(tool, source);
+				}
+				check.addNextStates(tool, sourceBatch, fingerprintBatch,
+						successorBatch, actionBatch, stateBatch);
+			}
+		}
+	}
+
+	@Override
+	public boolean supportsCompactGpuEdges() {
+		for (ILiveChecker candidate : checker) {
+			if (!(candidate instanceof LiveChecker)
+					|| candidate.getSolution().hasTableau()
+					|| !(((AbstractLiveChecker) candidate).writer
+							instanceof NoopLivenessStateWriter)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	@Override
+	public boolean supportsGpuCsrEdges() {
+		for (ILiveChecker candidate : checker) {
+			if (!(((AbstractLiveChecker) candidate).writer
+					instanceof NoopLivenessStateWriter)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	@Override
+	public boolean supportsGpuActionLabels() {
+		return true;
+	}
+
+	@Override
+	public void addNextStatesWithGpuActionLabels(final ITool tool,
+			final TLCState[] sources, final SetOfStates[] nextStates,
+			final long[][] actionLabelBits,
+			final int[] checkerActionOffsets) throws IOException {
+		if (sources == null || nextStates == null || actionLabelBits == null
+				|| checkerActionOffsets == null
+				|| sources.length != nextStates.length
+				|| sources.length != actionLabelBits.length
+				|| checkerActionOffsets.length != checker.length + 1
+				|| checkerActionOffsets[0] != 0
+				|| checkerActionOffsets[checker.length] > Long.SIZE) {
+			throw new IllegalArgumentException(
+					"invalid GPU liveness action-label batch");
+		}
+		for (int source = 0; source < sources.length; source++) {
+			if (sources[source] == null || nextStates[source] == null
+					|| actionLabelBits[source] == null
+					|| actionLabelBits[source].length
+							!= nextStates[source].size()) {
+				throw new IllegalArgumentException(
+						"GPU liveness labels do not match successor count");
+			}
+		}
+
+		final int batchSize = Math.max(1,
+				Integer.getInteger("tlc.gpu.checked.live.batch.sources", 1024));
+		for (int checkerIndex = 0; checkerIndex < checker.length;
+				checkerIndex++) {
+			final ILiveChecker check = checker[checkerIndex];
+			final OrderOfSolution oos = check.getSolution();
+			final int labelFirst = checkerActionOffsets[checkerIndex];
+			final int alen = checkerActionOffsets[checkerIndex + 1]
+					- labelFirst;
+			if (alen != oos.getCheckAction().length) {
+				throw new IllegalArgumentException(
+						"GPU liveness action-label layout does not match TLC");
+			}
+			for (int first = 0; first < sources.length; first += batchSize) {
+				final int count = Math.min(batchSize, sources.length - first);
+				final TLCState[] sourceBatch = new TLCState[count];
+				final long[] fingerprintBatch = new long[count];
+				final SetOfStates[] successorBatch = new SetOfStates[count];
+				final BitVector[] actionBatch = new BitVector[count];
+				final boolean[][] stateBatch = new boolean[count][];
+				for (int index = 0; index < count; index++) {
+					final int source = first + index;
+					final TLCState sourceState = sources[source];
+					final long[] labels = actionLabelBits[source];
+					final BitVector actionResults = new BitVector(
+							alen * labels.length);
+					for (int successor = 0; successor < labels.length;
+							successor++) {
+						final long bits = labels[successor];
+						for (int action = 0; action < alen; action++) {
+							if ((bits & (1L << (labelFirst + action))) != 0L) {
+								actionResults.set(successor * alen + action);
+							}
+						}
+					}
+					sourceBatch[index] = sourceState;
+					fingerprintBatch[index] = sourceState.fingerPrint();
+					successorBatch[index] = nextStates[source];
+					actionBatch[index] = actionResults;
+					stateBatch[index] = oos.checkState(tool, sourceState);
+				}
+				check.addNextStates(tool, sourceBatch, fingerprintBatch,
+						successorBatch, actionBatch, stateBatch);
+			}
+		}
+	}
+
+	@Override
+	public void addNextGpuEdges(final ITool tool, final TLCState[] sources,
+			final long[] sourceFingerprints, final int[] edgeOffsets,
+			final long[] targetFingerprints, final long[] actionLabelBits,
+			final int[] checkerActionOffsets) throws IOException {
+		if (!supportsCompactGpuEdges()
+				|| sources == null || sourceFingerprints == null
+				|| edgeOffsets == null || targetFingerprints == null
+				|| actionLabelBits == null || checkerActionOffsets == null
+				|| sourceFingerprints.length != sources.length
+				|| edgeOffsets.length != sources.length + 1
+				|| checkerActionOffsets.length != checker.length + 1
+				|| edgeOffsets[0] != 0
+				|| edgeOffsets[sources.length] != targetFingerprints.length
+				|| targetFingerprints.length != actionLabelBits.length
+				|| checkerActionOffsets[0] != 0
+				|| checkerActionOffsets[checker.length] > Long.SIZE) {
+			throw new IllegalArgumentException("invalid compact GPU liveness edge batch");
+		}
+		for (int i = 0; i < sources.length; i++) {
+			if (edgeOffsets[i] > edgeOffsets[i + 1]) {
+				throw new IllegalArgumentException("unordered GPU liveness edge offsets");
+			}
+		}
+		for (int checkerIndex = 0; checkerIndex < checker.length;
+				checkerIndex++) {
+			final LiveChecker liveChecker = (LiveChecker) checker[checkerIndex];
+			final int labelFirst = checkerActionOffsets[checkerIndex];
+			final int labelCount = checkerActionOffsets[checkerIndex + 1]
+					- labelFirst;
+			if (labelCount != liveChecker.oos.getCheckAction().length) {
+				throw new IllegalArgumentException(
+						"GPU liveness action-label layout does not match TLC");
+			}
+			final boolean[][] stateChecks = new boolean[sources.length][];
+			for (int source = 0; source < sources.length; source++) {
+				stateChecks[source] = liveChecker.oos.checkState(tool,
+						sources[source]);
+			}
+			liveChecker.addNextGpuEdges(sourceFingerprints, edgeOffsets,
+					targetFingerprints, actionLabelBits, labelFirst,
+					labelCount, stateChecks);
+		}
+	}
+
+	@Override
+	public synchronized void addNextGpuCsr(final ByteBuffer packet,
+			final int depth, final int[] checkerActionOffsets,
+			final int[] checkerStateOffsets,
+			final long[][] tableauNodeMasks) throws IOException {
+		if (!supportsGpuCsrEdges() || gpuCsrMaterialized) {
+			throw new IllegalStateException(
+					"GPU CSR graph cannot accept another packet");
+		}
+		if (checkerActionOffsets.length != checker.length + 1
+				|| checkerStateOffsets.length != checker.length + 1
+				|| tableauNodeMasks.length != checker.length) {
+			throw new IllegalArgumentException(
+					"GPU CSR liveness layout does not match TLC branches");
+		}
+		if (gpuCsrGraph == null) {
+			gpuCsrGraph = new GpuOffHeapCsrGraph(metadir,
+					checkerActionOffsets, checkerStateOffsets,
+					tableauNodeMasks);
+		}
+		gpuCsrGraph.append(packet, depth);
+		gpuCsrDirectChecked = false;
+	}
+
+	private synchronized void materializeGpuCsrGraph() throws IOException {
+		if (gpuCsrGraph == null || gpuCsrMaterialized) return;
+		final int configured = Math.max(1, Integer.getInteger(
+				"tlc.gpu.checked.liveness.workers", checker.length));
+		final int workers = Math.min(checker.length, configured);
+		final ExecutorService pool = Executors.newFixedThreadPool(workers);
+		final List<Future<?>> futures = new ArrayList<Future<?>>(checker.length);
+		for (int index = 0; index < checker.length; index++) {
+			final int checkerIndex = index;
+			futures.add(pool.submit(() -> {
+				try {
+					materializeGpuChecker(checkerIndex);
+				} catch (IOException e) {
+					throw new GpuCsrMaterializationException(e);
+				}
+			}));
+		}
+		pool.shutdown();
+		IOException failure = null;
+		for (Future<?> future : futures) {
+			try {
+				future.get();
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				failure = new IOException(
+						"interrupted while materializing GPU liveness CSR", e);
+				break;
+			} catch (ExecutionException e) {
+				final Throwable cause = e.getCause();
+				if (cause instanceof GpuCsrMaterializationException) {
+					failure = ((GpuCsrMaterializationException) cause).io;
+				} else {
+					failure = new IOException(
+							"GPU liveness CSR materialization failed", cause);
+				}
+				break;
+			}
+		}
+		if (failure != null) {
+			pool.shutdownNow();
+			try {
+				pool.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				failure.addSuppressed(e);
+			}
+			throw failure;
+		}
+		gpuCsrMaterialized = true;
+	}
+
+	private void materializeGpuChecker(final int checkerIndex)
+			throws IOException {
+		final ILiveChecker target = checker[checkerIndex];
+		if (target instanceof LiveChecker) {
+			materializeGpuPlainChecker(checkerIndex,
+					(LiveChecker) target);
+		} else if (target instanceof TableauLiveChecker) {
+			materializeGpuTableauChecker(checkerIndex,
+					(TableauLiveChecker) target);
+		} else {
+			throw new IOException("unsupported GPU CSR liveness checker "
+					+ target.getClass().getName());
+		}
+	}
+
+	private void materializeGpuPlainChecker(final int checkerIndex,
+			final LiveChecker target) throws IOException {
+		final int actionFirst = gpuCsrGraph.checkerActionOffsets()[checkerIndex];
+		final int actionCount = gpuCsrGraph.checkerActionOffsets()[checkerIndex + 1]
+				- actionFirst;
+		final int stateFirst = gpuCsrGraph.checkerStateOffsets()[checkerIndex];
+		final int stateCount = gpuCsrGraph.checkerStateOffsets()[checkerIndex + 1]
+				- stateFirst;
+		if (actionCount != target.oos.getCheckAction().length
+				|| stateCount != target.oos.getCheckState().length) {
+			throw new IOException(
+					"GPU CSR label layout does not match a liveness branch");
+		}
+		for (GpuOffHeapCsrGraph.Chunk chunk : gpuCsrGraph.chunks()) {
+			for (int source = 0; source < chunk.sourceCount(); source++) {
+				final long fingerprint = chunk.sourceFingerprint(source);
+				if (chunk.depth() == 0) {
+					target.dgraph.addInitNode(fingerprint, -1);
+				}
+				final GraphNode node = target.dgraph.getNode(fingerprint);
+				node.setCheckState(chunk.sourceStateLabels(source),
+						stateFirst, stateCount);
+				final int first = chunk.edgeOffset(source);
+				final int limit = chunk.edgeOffset(source + 1);
+				node.reserveTransitions(limit - first
+						+ (chunk.hasSelfLoop(source) ? 1 : 0));
+				for (int edge = first; edge < limit; edge++) {
+					final GpuOffHeapCsrGraph.SourceRef targetSource =
+							gpuCsrGraph.source(chunk.targetId(edge));
+					if (targetSource == null) {
+						throw new IOException("GPU CSR target has no source record: "
+								+ chunk.targetId(edge));
+					}
+					node.addTransition(
+							targetSource.chunk.sourceFingerprint(targetSource.ordinal), -1,
+							stateCount, actionCount,
+							chunk.actionLabels(edge), actionFirst, 0);
+				}
+				if (chunk.hasSelfLoop(source)) {
+					node.addTransition(fingerprint, -1, stateCount, actionCount,
+							chunk.sourceSelfActionMask(source), actionFirst, 0);
+				}
+				node.realign();
+				target.dgraph.addNode(node);
+			}
+		}
+	}
+
+	private void materializeGpuTableauChecker(final int checkerIndex,
+			final TableauLiveChecker target) throws IOException {
+		final OrderOfSolution solution = target.oos;
+		final TBGraph tableau = solution.getTableau();
+		final long[] consistencyMasks =
+				gpuCsrGraph.tableauNodeMasks(checkerIndex);
+		if (consistencyMasks.length != tableau.size()) {
+			throw new IOException(
+					"GPU CSR tableau layout does not match TLC");
+		}
+		final int actionFirst = gpuCsrGraph.checkerActionOffsets()[checkerIndex];
+		final int actionCount = gpuCsrGraph.checkerActionOffsets()[checkerIndex + 1]
+				- actionFirst;
+		final int stateFirst = gpuCsrGraph.checkerStateOffsets()[checkerIndex];
+		final int stateCount = gpuCsrGraph.checkerStateOffsets()[checkerIndex + 1]
+				- stateFirst;
+		final PrimitiveLongSet discovered = new PrimitiveLongSet(
+				Math.max(16L, gpuCsrGraph.sourceCount()));
+		final PrimitiveLongQueue pending = new PrimitiveLongQueue();
+
+		for (GpuOffHeapCsrGraph.Chunk chunk : gpuCsrGraph.chunks()) {
+			if (chunk.depth() != 0) continue;
+			for (int source = 0; source < chunk.sourceCount(); source++) {
+				final long labels = chunk.sourceStateLabels(source);
+				for (int init = 0; init < tableau.getInitCnt(); init++) {
+					final TBGraphNode node = tableau.getNode(init);
+					if (!consistent(labels,
+							consistencyMasks[node.getIndex()])) continue;
+					final long pair = pair(chunk.sourceId(source),
+							node.getIndex());
+					if (discovered.add(pair)) pending.add(pair);
+					target.dgraph.addInitNode(
+							chunk.sourceFingerprint(source), node.getIndex());
+					target.dgraph.recordNode(
+							chunk.sourceFingerprint(source), node.getIndex());
+				}
+			}
+		}
+
+		while (!pending.isEmpty()) {
+			final long pair = pending.remove();
+			final int sourceId = (int) (pair >>> 32);
+			final int tableauIndex = (int) pair;
+			final GpuOffHeapCsrGraph.SourceRef source =
+					gpuCsrGraph.source(sourceId);
+			if (source == null) {
+				throw new IOException("GPU CSR target has no source record: "
+						+ sourceId);
+			}
+			final GpuOffHeapCsrGraph.Chunk chunk = source.chunk;
+			final int ordinal = source.ordinal;
+			final long fingerprint = chunk.sourceFingerprint(ordinal);
+			final TBGraphNode tableauNode = tableau.getNode(tableauIndex);
+			final GraphNode graphNode = target.dgraph.getNode(fingerprint,
+					tableauIndex);
+			graphNode.setCheckState(chunk.sourceStateLabels(ordinal),
+					stateFirst, stateCount);
+				final int first = chunk.edgeOffset(ordinal);
+				final int limit = chunk.edgeOffset(ordinal + 1);
+				final long capacity = (long) (limit - first)
+						* tableauNode.nextSize()
+						+ (chunk.hasSelfLoop(ordinal)
+								? tableauNode.nextSize() : 0L);
+			graphNode.reserveTransitions((int) Math.min(Integer.MAX_VALUE,
+					capacity));
+				for (int edge = first; edge < limit; edge++) {
+					final GpuOffHeapCsrGraph.SourceRef targetSource =
+							gpuCsrGraph.source(chunk.targetId(edge));
+					if (targetSource == null) {
+						throw new IOException("GPU CSR target has no source record: "
+								+ chunk.targetId(edge));
+					}
+					final long targetFingerprint = targetSource.chunk
+							.sourceFingerprint(targetSource.ordinal);
+					final long targetLabels = targetSource.chunk
+							.sourceStateLabels(targetSource.ordinal);
+					for (int next = 0; next < tableauNode.nextSize(); next++) {
+					final TBGraphNode targetTableau =
+							tableauNode.nextAt(next);
+					final int targetTableauIndex = targetTableau.getIndex();
+					if (!consistent(targetLabels,
+							consistencyMasks[targetTableauIndex])) continue;
+						graphNode.addTransition(targetFingerprint,
+								targetTableauIndex, stateCount, actionCount,
+								chunk.actionLabels(edge), actionFirst, 0);
+					final long targetPair = pair(chunk.targetId(edge),
+							targetTableauIndex);
+					if (discovered.add(targetPair)) {
+						pending.add(targetPair);
+							target.dgraph.recordNode(targetFingerprint,
+									targetTableauIndex);
+					}
+				}
+				if (chunk.hasSelfLoop(ordinal)) {
+					final long selfLabels = chunk.sourceStateLabels(ordinal);
+					final long selfActions = chunk.sourceSelfActionMask(ordinal);
+					for (int next = 0; next < tableauNode.nextSize(); next++) {
+						final TBGraphNode targetTableau = tableauNode.nextAt(next);
+						final int targetTableauIndex = targetTableau.getIndex();
+						if (!consistent(selfLabels,
+								consistencyMasks[targetTableauIndex])) continue;
+						graphNode.addTransition(fingerprint, targetTableauIndex,
+								stateCount, actionCount, selfActions, actionFirst, 0);
+						final long targetPair = pair(chunk.sourceId(ordinal),
+								targetTableauIndex);
+						if (discovered.add(targetPair)) {
+							pending.add(targetPair);
+							target.dgraph.recordNode(fingerprint,
+									targetTableauIndex);
+						}
+					}
+				}
+			}
+			graphNode.realign();
+			target.dgraph.addNode(graphNode);
+			target.dgraph.setDone(fingerprint);
+		}
+	}
+
+	private static boolean consistent(final long labels,
+			final long required) {
+		return (labels & required) == required;
+	}
+
+	private static long pair(final int stableId, final int tableauIndex) {
+		return ((long) stableId << 32)
+				| (tableauIndex & 0xffffffffL);
+	}
 	
 //	// WARNING: Data-racy with multiple workers.
 //	private static final java.util.Map<Long, java.util.Set<TLCState>> LABELS = new java.util.HashMap<>();
@@ -169,6 +638,7 @@ public class LiveCheck implements ILiveCheck {
 	 * @see tlc2.tool.liveness.ILiveCheck#doLiveCheck()
 	 */
 	public boolean doLiveCheck() {
+		if (gpuCsrGraph != null && !gpuCsrMaterialized) return false;
 		for (int i = 0; i < checker.length; i++) {
 			// If one of the disk graph's size has increased by the given
 			// percentage, run liveness checking.
@@ -201,6 +671,9 @@ public class LiveCheck implements ILiveCheck {
 	
 	@Override
 	public int check(ITool tool, boolean forceCheck) throws Exception {
+		if (gpuCsrGraph != null && !gpuCsrMaterialized) {
+			return EC.NO_ERROR;
+		}
 		if (forceCheck) {
 			return check0(tool, false);
 		}
@@ -236,6 +709,23 @@ public class LiveCheck implements ILiveCheck {
 		if ("off".equals(TLCGlobals.lnCheck)) {
 			return EC.NO_ERROR;
 		}
+		if (gpuCsrDirectChecked) return EC.NO_ERROR;
+		if (gpuCsrGraph != null && !gpuCsrMaterialized
+				&& !gpuCsrDirectChecked) {
+			final GpuDirectLiveCheck.Result result = GpuDirectLiveCheck.check(
+					gpuCsrGraph, solutions, gpuProvenFalseActionLabels);
+			if (result == GpuDirectLiveCheck.Result.NO_ERROR) {
+				gpuCsrDirectChecked = true;
+				return EC.NO_ERROR;
+			}
+			if (result == GpuDirectLiveCheck.Result.VIOLATION) {
+				System.out.println("GPU CSR direct liveness: accepting cycle found; "
+						+ "materializing TLC graph for the counterexample");
+			}
+			// A violation still needs TLC's normal graph to print a counterexample;
+			// unsupported direct cases use the same compatibility fallback.
+		}
+		materializeGpuCsrGraph();
 		// Do *not* re-create the nodePtrTable after the check which takes a
 		// while for larger disk graphs.
 		return check0(tool, true);
@@ -286,7 +776,12 @@ public class LiveCheck implements ILiveCheck {
 		 * a violation found by another LW. However, if any LW fails to check, we terminate
 		 * model checking after all LWs completed.
 		 */
-		final int wNum = TLCGlobals.doSequentialLiveness() ? 1 : Math.min(checker.length, TLCGlobals.getNumWorkers());
+		final int configuredWorkers = Math.max(1, Integer.getInteger(
+				"tlc.gpu.checked.liveness.workers",
+				gpuCsrGraph != null ? checker.length
+						: TLCGlobals.getNumWorkers()));
+		final int wNum = TLCGlobals.doSequentialLiveness() ? 1
+				: Math.min(checker.length, configuredWorkers);
 		final ExecutorService pool = Executors.newFixedThreadPool(wNum);
 		// CS is really just a container around the set of Futures returned by the pool. It saves us from
 		// creating a low-level array.
@@ -418,9 +913,22 @@ public class LiveCheck implements ILiveCheck {
 	 * @see tlc2.tool.liveness.ILiveCheck#close()
 	 */
 	public void close() throws IOException {
+		IOException failure = null;
 		for (int i = 0; i < checker.length; i++) {
-			checker[i].close();
+			try {
+				checker[i].close();
+			} catch (IOException e) {
+				failure = e;
+			}
 		}
+		if (gpuCsrGraph != null) {
+			try {
+				gpuCsrGraph.close();
+			} catch (IOException e) {
+				if (failure == null) failure = e;
+			}
+		}
+		if (failure != null) throw failure;
 	}
 
 	/* Checkpoint. */
@@ -606,6 +1114,96 @@ public class LiveCheck implements ILiveCheck {
 					// has to be null.
 					Assert.check(TLCGlobals.mainChecker == null, EC.GENERAL);
 				}
+			}
+		}
+
+		@Override
+		public void addNextStates(final ITool tool, final TLCState[] sources,
+				final long[] fingerprints, final SetOfStates[] nextStates,
+				final BitVector[] checkActionResults,
+				final boolean[][] checkStateResults) throws IOException {
+			// Keep the coarse graph lock across the whole prepared chunk. Calls to
+			// addNextState re-enter the same monitor but no competing writer can
+			// force one lock handoff per source state.
+			synchronized (oos) {
+				for (int i = 0; i < sources.length; i++) {
+					addNextState(tool, sources[i], fingerprints[i], nextStates[i],
+							checkActionResults[i], checkStateResults[i]);
+				}
+			}
+		}
+
+		private void addNextGpuEdges(final long[] sourceFingerprints,
+				final int[] edgeOffsets, final long[] targetFingerprints,
+				final long[] actionLabelBits, final int labelFirst,
+				final int labelCount, final boolean[][] stateChecks)
+				throws IOException {
+			synchronized (oos) {
+				for (int source = 0; source < sourceFingerprints.length;
+						source++) {
+					final long sourceFingerprint = sourceFingerprints[source];
+					final GraphNode node = dgraph.getNode(sourceFingerprint);
+					final int oldSuccessors = node.succSize();
+					node.setCheckState(stateChecks[source]);
+					final int first = edgeOffsets[source];
+					final int limit = edgeOffsets[source + 1];
+					final LongFingerprintSet transitions =
+							new LongFingerprintSet(oldSuccessors + limit - first);
+					for (int existing = 0; existing < oldSuccessors; existing++) {
+						transitions.add(node.getStateFP(existing));
+					}
+					node.reserveTransitions(limit - first);
+					for (int edge = first; edge < limit; edge++) {
+						final long target = targetFingerprints[edge];
+						if (transitions.add(target)) {
+							node.addTransition(target, -1,
+									stateChecks[source].length, labelCount,
+									actionLabelBits[edge], labelFirst,
+									0);
+						}
+					}
+					if ((oldSuccessors == 0 && node.succSize() == 0)
+							|| oldSuccessors < node.succSize()) {
+						node.realign();
+						dgraph.addNode(node);
+					} else {
+						Assert.check(TLCGlobals.mainChecker == null, EC.GENERAL);
+					}
+				}
+			}
+		}
+
+		private final class LongFingerprintSet {
+			private final long[] values;
+			private final boolean[] used;
+			private final int mask;
+
+			private LongFingerprintSet(final int expected) {
+				long requested = Math.max(4L, (long) expected * 2L);
+				int capacity = 4;
+				while (capacity < requested && capacity < (1 << 30)) {
+					capacity <<= 1;
+				}
+				this.values = new long[capacity];
+				this.used = new boolean[capacity];
+				this.mask = capacity - 1;
+			}
+
+			private boolean add(final long value) {
+				long mixed = value;
+				mixed ^= mixed >>> 33;
+				mixed *= 0xff51afd7ed558ccdL;
+				mixed ^= mixed >>> 33;
+				mixed *= 0xc4ceb9fe1a85ec53L;
+				mixed ^= mixed >>> 33;
+				int slot = (int) mixed & mask;
+				while (used[slot]) {
+					if (values[slot] == value) return false;
+					slot = (slot + 1) & mask;
+				}
+				used[slot] = true;
+				values[slot] = value;
+				return true;
 			}
 		}
 
@@ -973,6 +1571,111 @@ public class LiveCheck implements ILiveCheck {
 		 */
 		public AbstractDiskGraph getDiskGraph() {
 			return dgraph;
+		}
+	}
+
+	private static final class GpuCsrMaterializationException
+			extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+		private final IOException io;
+
+		private GpuCsrMaterializationException(final IOException io) {
+			super(io);
+			this.io = io;
+		}
+	}
+
+	private static final class PrimitiveLongSet {
+		private long[] values;
+		private int mask;
+		private int size;
+
+		private PrimitiveLongSet(final long expected) {
+			int capacity = 16;
+			final long requested = Math.max(16L, expected * 2L);
+			while (capacity < requested && capacity < (1 << 30)) {
+				capacity <<= 1;
+			}
+			if (capacity < requested) {
+				throw new OutOfMemoryError(
+						"GPU tableau pair set exceeds Java array capacity");
+			}
+			values = new long[capacity];
+			mask = capacity - 1;
+		}
+
+		private boolean add(final long value) {
+			if (value == 0L) {
+				throw new IllegalArgumentException("zero GPU tableau pair");
+			}
+			if ((long) (size + 1) * 10L >= (long) values.length * 6L) {
+				grow();
+			}
+			int slot = mix(value) & mask;
+			while (values[slot] != 0L) {
+				if (values[slot] == value) return false;
+				slot = (slot + 1) & mask;
+			}
+			values[slot] = value;
+			size++;
+			return true;
+		}
+
+		private void grow() {
+			if (values.length >= (1 << 30)) {
+				throw new OutOfMemoryError("GPU tableau pair set is full");
+			}
+			final long[] old = values;
+			values = new long[old.length << 1];
+			mask = values.length - 1;
+			size = 0;
+			for (long value : old) if (value != 0L) add(value);
+		}
+
+		private static int mix(final long value) {
+			long x = value;
+			x ^= x >>> 33;
+			x *= 0xff51afd7ed558ccdL;
+			x ^= x >>> 33;
+			x *= 0xc4ceb9fe1a85ec53L;
+			x ^= x >>> 33;
+			return (int) x;
+		}
+	}
+
+	private static final class PrimitiveLongQueue {
+		private long[] values = new long[1024];
+		private int head;
+		private int size;
+
+		private boolean isEmpty() {
+			return size == 0;
+		}
+
+		private void add(final long value) {
+			if (size == values.length) grow();
+			values[(head + size) & (values.length - 1)] = value;
+			size++;
+		}
+
+		private long remove() {
+			if (size == 0) throw new IllegalStateException("empty GPU pair queue");
+			final long value = values[head];
+			head = (head + 1) & (values.length - 1);
+			size--;
+			return value;
+		}
+
+		private void grow() {
+			if (values.length >= (1 << 30)) {
+				throw new OutOfMemoryError("GPU tableau queue is full");
+			}
+			final long[] grown = new long[values.length << 1];
+			for (int i = 0; i < size; i++) {
+				grown[i] = values[(head + i) & (values.length - 1)];
+			}
+			values = grown;
+			head = 0;
 		}
 	}
 }

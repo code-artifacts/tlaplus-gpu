@@ -41,6 +41,18 @@ class LNStateEnabled extends LNState {
 		this.isBox = isBox;
 	}
 
+	final ExprNode getPredicate() {
+		return pred;
+	}
+
+	final ExprNode getSubscript() {
+		return subscript;
+	}
+
+	final boolean isBoxAction() {
+		return isBox;
+	}
+
 	public final boolean eval(ITool tool, TLCState s1, TLCState s2) {
 		// Note that s2 is useless.
 		if (this.isBox && this.subscript != null) {

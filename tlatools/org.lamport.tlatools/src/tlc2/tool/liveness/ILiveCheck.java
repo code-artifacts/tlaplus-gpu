@@ -27,6 +27,7 @@
 package tlc2.tool.liveness;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.function.Supplier;
 
 import tlc2.tool.ITool;
@@ -48,6 +49,83 @@ public interface ILiveCheck {
 	 * called after the successors of s0 are computed.
 	 */
 	void addNextState(ITool tool, TLCState s0, long fp0, SetOfStates nextStates) throws IOException;
+
+	/**
+	 * Adds a batch of already generated source/successor sets. GPU backends use
+	 * this entry point to avoid re-evaluating Next on the host. Implementations
+	 * may override it to amortize graph locks and temporary allocations.
+	 */
+	default void addNextStates(final ITool tool, final TLCState[] sources,
+			final SetOfStates[] nextStates) throws IOException {
+		if (sources == null || nextStates == null
+				|| sources.length != nextStates.length) {
+			throw new IllegalArgumentException("mismatched liveness edge batch");
+		}
+		for (int i = 0; i < sources.length; i++) {
+			addNextState(tool, sources[i], sources[i].fingerPrint(), nextStates[i]);
+		}
+	}
+
+	/**
+	 * Returns whether this instance can consume GPU-produced action labels and
+	 * fingerprint-only edges without materializing target states on the host.
+	 */
+	default boolean supportsCompactGpuEdges() {
+		return false;
+	}
+
+	/**
+	 * Returns whether this instance can consume one shared, state-labelled CSR
+	 * graph. Unlike the older compact interface, tableau branches are allowed.
+	 */
+	default boolean supportsGpuCsrEdges() {
+		return false;
+	}
+
+	/**
+	 * Returns whether this implementation can consume action-label bits that
+	 * were evaluated by a GPU while still receiving complete target states.
+	 */
+	default boolean supportsGpuActionLabels() {
+		return false;
+	}
+
+	/** Negated boxed-action labels proved false by checked-auto's edge checks. */
+	default void setGpuProvenFalseActionLabels(final long labels) { }
+
+	/**
+	 * Adds complete source/successor sets with action predicates already
+	 * evaluated. One label mask is supplied for every successor in the
+	 * corresponding {@link SetOfStates} iteration order.
+	 */
+	default void addNextStatesWithGpuActionLabels(final ITool tool,
+			final TLCState[] sources, final SetOfStates[] nextStates,
+			final long[][] actionLabelBits,
+			final int[] checkerActionOffsets) throws IOException {
+		throw new UnsupportedOperationException(
+				"GPU liveness action labels are not supported");
+	}
+
+	/**
+	 * Adds source-grouped GPU edges. {@code edgeOffsets} has one extra terminal
+	 * entry; label bits are indexed by {@code checkerActionOffsets}.
+	 */
+	default void addNextGpuEdges(final ITool tool, final TLCState[] sources,
+			final long[] sourceFingerprints, final int[] edgeOffsets,
+			final long[] targetFingerprints, final long[] actionLabelBits,
+			final int[] checkerActionOffsets) throws IOException {
+		throw new UnsupportedOperationException(
+				"compact GPU liveness edges are not supported");
+	}
+
+	/** Stores one GPU-produced, source-grouped CSR packet for shared liveness. */
+	default void addNextGpuCsr(final ByteBuffer packet, final int depth,
+			final int[] checkerActionOffsets,
+			final int[] checkerStateOffsets,
+			final long[][] tableauNodeMasks) throws IOException {
+		throw new UnsupportedOperationException(
+				"GPU CSR liveness edges are not supported");
+	}
 	
 	/**
 	 * true iff a call to {@link ILiveCheck#check(ITool, boolean)} would indeed result in liveness checking.

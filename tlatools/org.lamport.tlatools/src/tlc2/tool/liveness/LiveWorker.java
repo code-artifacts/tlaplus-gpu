@@ -593,6 +593,9 @@ public class LiveWorker implements Callable<Boolean> {
 		final boolean[] AEStateRes = new boolean[aeslen];
 		final boolean[] AEActionRes = new boolean[aealen];
 		final boolean[] promiseRes = new boolean[plen];
+		int missingAEStates = aeslen;
+		int missingAEActions = aealen;
+		int missingPromises = plen;
 		final int[] eaaction = this.pem.EAAction;
 
 		// Extract a node from the nodePtrTable "com".
@@ -624,7 +627,7 @@ public class LiveWorker implements Callable<Boolean> {
 				final GraphNode curNode = this.dg.getNode(state1, tidx1, loc1);
 
 				// Check AEState:
-				for (int i = 0; i < aeslen; i++) {
+				for (int i = 0; missingAEStates > 0 && i < aeslen; i++) {
 					// Only ever set AEStateRes[i] to true, but never to false
 					// once it was true. It only matters if one state in com
 					// satisfies PEM's liveness property due to []<>~p (which is
@@ -637,6 +640,9 @@ public class LiveWorker implements Callable<Boolean> {
 					if (!AEStateRes[i]) {
 						int idx = this.pem.AEState[i];
 						AEStateRes[i] = curNode.getCheckState(idx);
+						if (AEStateRes[i]) {
+							missingAEStates--;
+						}
 						// Can stop checking AEStates the moment AEStateRes
 						// is completely set to true. However, most of the time
 						// aeslen is small and the compiler will probably optimize
@@ -653,7 +659,8 @@ public class LiveWorker implements Callable<Boolean> {
 				// added to the graph and the actual state and not just its
 				// fingerprint was available. Here, the result is just being
 				// looked up.
-				final int succCnt = aealen > 0 ? curNode.succSize() : 0; // No point in looping successors if there are no AEActions to check on them.
+				final int succCnt = missingAEActions > 0
+						? curNode.succSize() : 0;
 				for (int i = 0; i < succCnt; i++) {
 					final long nextState = curNode.getStateFP(i);
 					final int nextTidx = curNode.getTidx(i);
@@ -703,21 +710,31 @@ public class LiveWorker implements Callable<Boolean> {
 						continue;
 					}
 					for (int j = 0; j < aealen; j++) {
-						// Only set false to true, but never true to false. 
+						// Only set false to true, but never true to false.
 						if (!AEActionRes[j]) {
 							final int idx = this.pem.AEAction[j];
 							AEActionRes[j] = curNode.getCheckAction(slen, alen, i, idx);
+							if (AEActionRes[j]) {
+								missingAEActions--;
+							}
 						}
+					}
+					if (missingAEActions == 0) {
+						break;
 					}
 				}
 
 				// Check that the component is fulfilling. (See MP page 453.)
 				// Note that the promises are precomputed and stored in oos.
-				for (int i = 0; i < plen; i++) {
+				for (int i = 0; missingPromises > 0 && i < plen; i++) {
+					if (promiseRes[i]) {
+						continue;
+					}
 					final LNEven promise = this.oos.getPromises()[i];
 					final TBPar par = curNode.getTNode(this.oos.getTableau()).getPar();
 					if (par.isFulfilling(promise)) {
 						promiseRes[i] = true;
+						missingPromises--;
 					}
 				}
 			}

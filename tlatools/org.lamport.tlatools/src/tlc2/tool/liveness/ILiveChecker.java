@@ -48,6 +48,16 @@ public interface ILiveChecker {
 	void addNextState(ITool tool, TLCState s0, long fp0, SetOfStates nextStates,
 			BitVector checkActionResults, boolean[] checkStateResults) throws IOException;
 
+	default void addNextStates(final ITool tool, final TLCState[] sources,
+			final long[] fingerprints, final SetOfStates[] nextStates,
+			final BitVector[] checkActionResults,
+			final boolean[][] checkStateResults) throws IOException {
+		for (int i = 0; i < sources.length; i++) {
+			addNextState(tool, sources[i], fingerprints[i], nextStates[i],
+					checkActionResults[i], checkStateResults[i]);
+		}
+	}
+
 	AbstractDiskGraph getDiskGraph();
 
 	OrderOfSolution getSolution();

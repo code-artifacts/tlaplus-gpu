@@ -26,6 +26,8 @@ import tlc2.tool.fp.FPSetFactory;
 import tlc2.tool.impl.CallStackTool;
 import tlc2.tool.liveness.LiveCheck;
 import tlc2.tool.gpu.GPUFrontier;
+import tlc2.tool.gpu.GpuCheckedAutoFrontier;
+import tlc2.tool.gpu.GpuCheckedExecutionPlan;
 import tlc2.tool.gpu.GpuStateSetRecorder;
 import tlc2.tool.queue.IStateQueue;
 import tlc2.util.IStateWriter;
@@ -242,8 +244,9 @@ public class ModelChecker extends AbstractChecker
         {
             report("running TLC");
             if (TLCGlobals.useGPU) {
-            	// GPU 主循环：禁用基于 StateQueue 的 CPU 扩展。
-            	result = this.runTLCGPU();
+	            // Dispatch once. The historical GPU loop remains unchanged.
+	            result = GpuCheckedAutoFrontier.requested()
+	                    ? this.runTLCGPUCheckedAuto() : this.runTLCGPU();
             } else {
             	// 传统 CPU 主循环：基于 StateQueue 和 Worker 线程。
             	result = this.runTLC(Integer.MAX_VALUE);
@@ -287,7 +290,7 @@ public class ModelChecker extends AbstractChecker
                 }
 
                 if (TLCGlobals.useGPU) {
-                    final long[] gpuStats = tlc2.tool.gpu.GPUFrontier.stats();
+                    final long[] gpuStats = activeGPUStats();
                     reportSuccess(gpuStats[1], gpuStats[0] + numberOfInitialStates);
                 } else {
                     reportSuccess(this.theFPSet, getStatesGenerated());
@@ -893,7 +896,7 @@ public class ModelChecker extends AbstractChecker
         // The depth used to only be reported on success, but this seems bogus since TLC reports
         // the number states above.
 		final long summaryDepth = TLCGlobals.useGPU
-				? tlc2.tool.gpu.GPUFrontier.stats()[3]
+				? activeGPUStats()[3]
 				: this.trace.getLevelForReporting();
 		MP.printMessage(EC.TLC_SEARCH_DEPTH,
 				String.valueOf(summaryGenerated == 0L ? 0 : summaryDepth));
@@ -936,7 +939,7 @@ public class ModelChecker extends AbstractChecker
         oldFPSetSize = fpSetSize;
         
 		MP.printMessage(EC.TLC_PROGRESS_STATS, new String[] {
-                String.valueOf(TLCGlobals.useGPU ? tlc2.tool.gpu.GPUFrontier.stats()[3] : this.trace.getLevelForReporting()),
+                String.valueOf(TLCGlobals.useGPU ? activeGPUStats()[3] : this.trace.getLevelForReporting()),
                 MP.format(l),
                 MP.format(fpSetSize),
                 MP.format(getStateQueueSize()),
@@ -1133,13 +1136,107 @@ public class ModelChecker extends AbstractChecker
         return EC.NO_ERROR;
     }
 
+    private int runTLCGPUCheckedAuto() throws Exception {
+        final int varCount = TLCState.vars != null ? TLCState.vars.length : 0;
+        final int maxStates = TLCGlobals.setBound;
+        final long queuedInitialStates = this.theStateQueue.size();
+        final int planInitialStates = queuedInitialStates > Integer.MAX_VALUE
+                ? Integer.MAX_VALUE : (int) queuedInitialStates;
+        final GpuCheckedExecutionPlan plan = GpuCheckedExecutionPlan.select(
+                this.tool, planInitialStates, this.checkDeadlock, this.checkLiveness);
+
+        GpuCheckedAutoFrontier.init(maxStates, varCount, this.tool, plan,
+                this.theFPSet, this.liveCheck);
+        TLCState initial;
+        long streamed = 0L;
+        while ((initial = this.theStateQueue.dequeue()) != null) {
+            GpuCheckedAutoFrontier.appendInitial(initial);
+            streamed++;
+        }
+        if (streamed == 0L) {
+            throw new IllegalStateException(
+                    "checked-auto found no in-model initial state in TLC's queue");
+        }
+        GpuCheckedAutoFrontier.finishInitial();
+
+        if (Boolean.getBoolean(GpuCheckedExecutionPlan.REPORT_PROPERTY)) {
+            System.out.println("GPU checked-auto initialization: streamed=" + streamed
+                    + ", generated=" + this.numberOfInitialStates
+                    + ", frontierMode=" + GpuCheckedAutoFrontier.frontierMode());
+        }
+
+        if (Boolean.parseBoolean(
+                System.getProperty("tlc.gpu.generic.drain", "true"))) {
+            final int frontierSize = GpuCheckedAutoFrontier.drain();
+            printCheckedAutoProgress();
+            if (frontierSize <= 0) {
+                this.done = true;
+                return EC.NO_ERROR;
+            }
+        }
+
+        while (true) {
+            final int frontierSize = GpuCheckedAutoFrontier.step();
+            printCheckedAutoProgress();
+            if (frontierSize <= 0) {
+                this.done = true;
+                break;
+            }
+            final int result = this.doPeriodicWork();
+            if (result != EC.NO_ERROR) return result;
+        }
+        return EC.NO_ERROR;
+    }
+
+    private static void printCheckedAutoProgress() {
+        final long[] stats = GpuCheckedAutoFrontier.stats();
+        final long[] transfer = GpuCheckedAutoFrontier.transferStats();
+        final StringBuilder progress = new StringBuilder(384);
+        progress.append("GPU progress: backend=CHECKED_AUTO")
+                .append(", mode=checked-auto-gpu-segmented")
+                .append(", depth=").append(stats.length > 3 ? stats[3] : -1L)
+                .append(", frontier=").append(stats.length > 2 ? stats[2] : -1L)
+                .append(", generated=").append(stats.length > 0 ? stats[0] : -1L)
+                .append(", distinct=").append(stats.length > 1 ? stats[1] : -1L);
+        if (stats.length >= 8) {
+            progress.append(", heapWords=").append(stats[6])
+                    .append(", heapPeakWords=").append(stats[7]);
+        }
+        if (transfer.length >= 12) {
+            progress.append(", frontierMode=")
+                    .append(GpuCheckedAutoFrontier.frontierMode())
+                    .append(", h2dBytes=").append(transfer[0])
+                    .append(", d2hPayloadBytes=").append(transfer[1])
+                    .append(", d2hHeaderBytes=").append(transfer[2])
+                    .append(", h2dCalls=").append(transfer[3])
+                    .append(", d2hCalls=").append(transfer[4])
+                    .append(", h2dWaitNanos=").append(transfer[5])
+                    .append(", d2hWaitNanos=").append(transfer[6])
+                    .append(", segmentHeaders=").append(transfer[7])
+                    .append(", acceptedStates=").append(transfer[8])
+                    .append(", dynamicHeapWords=").append(transfer[9])
+                    .append(", shareHits=").append(transfer[10])
+                    .append(", shareMisses=").append(transfer[11]);
+            if (transfer.length >= 14) {
+                progress.append(", rawEdges=").append(transfer[12])
+                        .append(", csrEdges=").append(transfer[13]);
+            }
+        }
+        System.out.println(progress.toString());
+    }
+
+    private static long[] activeGPUStats() {
+        return GpuCheckedAutoFrontier.requested()
+                ? GpuCheckedAutoFrontier.stats() : GPUFrontier.stats();
+    }
+
 	/* (non-Javadoc)
 	 * @see tlc2.tool.AbstractChecker#getStatesGenerated()
 	 */
 	@Override
     public long getStatesGenerated() {
         if (TLCGlobals.useGPU) {
-            final long[] gpuStats = tlc2.tool.gpu.GPUFrontier.stats();
+            final long[] gpuStats = activeGPUStats();
             return gpuStats[0] + numberOfInitialStates;
         }
     	long sum = numberOfInitialStates;
@@ -1216,7 +1313,7 @@ public class ModelChecker extends AbstractChecker
 	@Override
 	public long getStateQueueSize() {
         if (TLCGlobals.useGPU) {
-            return tlc2.tool.gpu.GPUFrontier.stats()[2];
+            return activeGPUStats()[2];
         }
 		return theStateQueue.size();
 	}
@@ -1227,7 +1324,7 @@ public class ModelChecker extends AbstractChecker
 	@Override
 	public long getDistinctStatesGenerated() {
         if (TLCGlobals.useGPU) {
-            return tlc2.tool.gpu.GPUFrontier.stats()[1];
+            return activeGPUStats()[1];
         }
 		return theFPSet.size();
 	}
@@ -1307,7 +1404,8 @@ public class ModelChecker extends AbstractChecker
 							GpuStateSetRecorder.recordCpuInitial(curState);
 
 						// build behavior graph for liveness checking
-						if (checkLiveness) {
+						if (checkLiveness
+								&& !GpuCheckedAutoFrontier.requested()) {
 							liveCheck.addInitState(tool.noDebug(), curState, fp);
 						}
 					}
@@ -1361,4 +1459,3 @@ public class ModelChecker extends AbstractChecker
 		return this.tool.getModuleFiles(resolver);
 	}
 }
-	

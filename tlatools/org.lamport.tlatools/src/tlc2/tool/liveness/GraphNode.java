@@ -154,6 +154,32 @@ public class GraphNode extends AbstractGraphNode {
 		this.offset = len;
 	}
 
+	/** Reserves one contiguous block for a prepared transition batch. */
+	final void reserveTransitions(final int transitions) {
+		if (transitions <= 0) return;
+		if (this.offset == NO_FREE_SLOTS) {
+			allocate(transitions);
+			return;
+		}
+		final int free = (this.nnodes.length - this.offset)
+				/ NNODE_RECORD_SIZE;
+		if (free >= transitions) return;
+		final int[] grown = new int[this.nnodes.length
+				+ NNODE_RECORD_SIZE * (transitions - free)];
+		System.arraycopy(this.nnodes, 0, grown, 0, this.offset);
+		this.nnodes = grown;
+	}
+
+	/** Sets state checks directly from the global GPU state-label mask. */
+	final void setCheckState(final long labels, final int labelOffset,
+			final int labelCount) {
+		for (int i = 0; i < labelCount; i++) {
+			if ((labels & (1L << (labelOffset + i))) != 0L) {
+				this.checks.set(i);
+			}
+		}
+	}
+
 	/**
 	 * Add a new transition to the node target.
 	 * 
@@ -209,6 +235,28 @@ public class GraphNode extends AbstractGraphNode {
 		this.nnodes[this.offset + 1] = (int) (fp & 0xFFFFFFFFL);
 		this.nnodes[this.offset + 2] = tidx;
 		this.offset = this.offset + NNODE_RECORD_SIZE;
+		if (this.offset == this.nnodes.length) {
+			this.offset = NO_FREE_SLOTS;
+		}
+	}
+
+	/** Adds a transition from a compact GPU action-label bit mask. */
+	final void addTransition(long fp, int tidx, int slen, int alen,
+			final long actionLabels, final int labelOffset,
+			final int allocationHint) {
+		int pos = slen + alen * this.succSize();
+		for (int i = 0; i < alen; i++) {
+			if ((actionLabels & (1L << (labelOffset + i))) != 0L) {
+				this.checks.set(pos + i);
+			}
+		}
+		if (this.offset == NO_FREE_SLOTS) {
+			this.allocate(Math.max(allocationHint, 1));
+		}
+		this.nnodes[this.offset] = (int) (fp >>> 32);
+		this.nnodes[this.offset + 1] = (int) (fp & 0xFFFFFFFFL);
+		this.nnodes[this.offset + 2] = tidx;
+		this.offset += NNODE_RECORD_SIZE;
 		if (this.offset == this.nnodes.length) {
 			this.offset = NO_FREE_SLOTS;
 		}

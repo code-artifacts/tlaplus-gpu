@@ -111,6 +111,17 @@ public class TBGraphNode {
 		}
 		return true;
 	}
+
+	/** Returns GPU-lowerable descriptions for every local consistency test. */
+	public GpuStateLabelDescriptor[] getGpuStateLabelDescriptors() {
+		final GpuStateLabelDescriptor[] descriptors =
+				new GpuStateLabelDescriptor[statePreds.length];
+		for (int i = 0; i < statePreds.length; i++) {
+			descriptors[i] = GpuStateLabelDescriptor.classify(statePreds[i]);
+			if (descriptors[i] == null) return null;
+		}
+		return descriptors;
+	}
 	
 	private final boolean isSelfLoop() {
 		if (nextSize() == 1) {
