@@ -76,6 +76,8 @@ public final class GpuCheckedTlaIR {
     public static final int OP_FCN_SET_MEMBER = 67;
     public static final int OP_RECORD_ARITY_EQ = 68;
     public static final int OP_RECORD_FIELD_MEMBER = 69;
+    /** Semantic-backend-only lowering of SetToSeq's injective CHOOSE. */
+    public static final int OP_SET_TO_SEQ = 70;
 
     public static final int STATUS_OK = 0;
     public static final int STATUS_STACK_OVERFLOW = 1;

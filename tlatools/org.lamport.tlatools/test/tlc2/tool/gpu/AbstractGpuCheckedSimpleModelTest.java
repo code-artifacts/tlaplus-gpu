@@ -82,6 +82,12 @@ public abstract class AbstractGpuCheckedSimpleModelTest {
 
     protected final GpuCheckedTlaSuccessorIR compileWithSemanticChecks(
             final String semanticConfig) throws Exception {
+        return compileWithSemanticChecks(semanticConfig, false);
+    }
+
+    protected final GpuCheckedTlaSuccessorIR compileWithSemanticChecks(
+            final String semanticConfig, final boolean semanticExtensions)
+            throws Exception {
         final Path repository = findRepositoryRoot();
         final Path probes = repository.resolve("gpu_support_probes");
         final Path models = repository.resolve(modelDirectory);
@@ -98,7 +104,7 @@ public abstract class AbstractGpuCheckedSimpleModelTest {
         try {
             return GpuCheckedTlaSuccessorCompiler.compileActions(tool,
                     prototype, tool.getActions(), tool.getInvariants(),
-                    tool.getImpliedActions(), liveCheck);
+                    tool.getImpliedActions(), liveCheck, semanticExtensions);
         } finally {
             liveCheck.close();
         }

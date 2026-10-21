@@ -75,6 +75,8 @@ public class MethodValue extends OpValue {
   @Override
   public final byte getKind() { return METHODVALUE; }
 
+	public final Method getMethod() { return md; }
+
   @Override
   public final IValue initialize() {
 	  this.deepNormalize();

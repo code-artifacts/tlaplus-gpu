@@ -93,6 +93,28 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             final TLCState prototype, final Action[] actions,
             final Action[] invariants, final Action[] actionProperties,
             final ILiveCheck liveCheck) {
+        return compileActions(tool, prototype, actions, invariants,
+                actionProperties, liveCheck, false);
+    }
+
+    public static GpuCheckedTlaSuccessorIR compileActions(final ITool tool,
+            final TLCState prototype, final Action[] actions,
+            final Action[] invariants, final Action[] actionProperties,
+            final ILiveCheck liveCheck, final boolean semanticExtensions) {
+        final boolean previous = GpuCheckedTlaIRCompiler
+                .pushSemanticExtensions(semanticExtensions);
+        try {
+            return compileActionsInternal(tool, prototype, actions, invariants,
+                    actionProperties, liveCheck);
+        } finally {
+            GpuCheckedTlaIRCompiler.restoreSemanticExtensions(previous);
+        }
+    }
+
+    private static GpuCheckedTlaSuccessorIR compileActionsInternal(
+            final ITool tool, final TLCState prototype, final Action[] actions,
+            final Action[] invariants, final Action[] actionProperties,
+            final ILiveCheck liveCheck) {
         final OpDeclNode[] vars = prototype.getVars();
         final GpuCheckedTlaSuccessorIR.Builder builder = new GpuCheckedTlaSuccessorIR.Builder(variableNames(vars));
         int rootRelation = -1;

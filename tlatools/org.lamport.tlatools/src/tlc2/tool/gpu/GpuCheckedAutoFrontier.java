@@ -13,6 +13,7 @@ public final class GpuCheckedAutoFrontier {
     private static ITool tool;
     private static GpuCheckedExecutionPlan plan;
     private static GpuCheckedTlaSuccessorIR ir;
+    private static GpuCheckedSemanticDescriptor semanticDescriptor;
     private static long initialStates;
     private static long[] lastStats = new long[12];
     private static FPSet fpSet;
@@ -50,10 +51,16 @@ public final class GpuCheckedAutoFrontier {
         tool = modelTool;
         plan = executionPlan;
         ir = null;
+        semanticDescriptor = null;
         initialStates = 0L;
         lastStats = new long[12];
         fpSet = modelFPSet;
         liveCheck = modelLiveCheck;
+        if (GpuCheckedExecutionPlan.isGpuSemanticBackendRequested()) {
+            GpuCheckedSemanticRuntime.beginInitialization();
+        } else {
+            GpuCheckedSemanticRuntime.reset();
+        }
     }
 
     public static void appendInitial(final TLCState state) {
@@ -63,18 +70,116 @@ public final class GpuCheckedAutoFrontier {
         final CheckedValueEncoder.EncodedSemanticState encoded =
                 CheckedValueEncoder.encodeSemanticState(state);
         if (initialStates == 0L) {
-            ir = GpuCheckedTlaSuccessorCompiler.compileActions(
+            if (GpuCheckedExecutionPlan.isUnifiedRequested()) {
+                initializeUnified(state, encoded);
+                initialStates++;
+                return;
+            }
+            final GpuCheckedTlaSuccessorIR baselineIR =
+                    GpuCheckedTlaSuccessorCompiler.compileActions(
                     tool, state, tool.getActions(), tool.getInvariants(),
                     tool.getImpliedActions(), liveCheck);
-            GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
-                    encoded.heap.length + ir.constantHeap().length, ir, plan);
-            GpuTlaCheckedFrontier.configureSemanticChecks(
-                    tool, plan, fpSet, liveCheck, ir);
-            GpuTlaCheckedFrontier.loadInitial(encoded, state);
+            ir = baselineIR;
+            final boolean semanticRequested = GpuCheckedExecutionPlan
+                    .isGpuSemanticBackendRequested();
+            if (semanticRequested) {
+                try {
+                    final GpuCheckedTlaSuccessorIR semanticIR =
+                            GpuCheckedTlaSuccessorCompiler.compileActions(
+                                tool, state, tool.getActions(),
+                                tool.getInvariants(), tool.getImpliedActions(),
+                                liveCheck, true);
+                    final GpuCheckedSemanticDescriptor semanticProof =
+                            GpuCheckedSemanticDescriptor.select(tool, plan,
+                                    semanticIR, encoded, liveCheck);
+                    if (semanticProof.enabled()) ir = semanticIR;
+                    semanticDescriptor = semanticProof;
+                    if (!semanticProof.enabled()) {
+                        GpuCheckedSemanticRuntime.fallback(
+                                semanticProof.fallbackReason());
+                    }
+                } catch (RuntimeException semanticCompileFailure) {
+                    ir = baselineIR;
+                    semanticDescriptor = GpuCheckedSemanticDescriptor
+                            .runtimeFallback("semantic IR compilation failed: "
+                                    + semanticCompileFailure.getMessage());
+                    GpuCheckedSemanticRuntime.fallback(
+                            semanticDescriptor.fallbackReason());
+                }
+            } else {
+                semanticDescriptor = GpuCheckedSemanticDescriptor.select(tool,
+                        plan, baselineIR, encoded, liveCheck);
+            }
+            if (semanticRequested && !semanticDescriptor.enabled()) {
+                restoreBaselineLivenessLabels(state);
+            }
+            try {
+                GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
+                        encoded.heap.length + ir.constantHeap().length, ir,
+                        plan, semanticDescriptor);
+                GpuTlaCheckedFrontier.configureSemanticChecks(
+                        tool, plan, fpSet, liveCheck, ir,
+                        semanticDescriptor);
+                GpuTlaCheckedFrontier.loadInitial(encoded, state);
+                if (semanticDescriptor.enabled()) {
+                    GpuCheckedSemanticRuntime.activate();
+                }
+            } catch (RuntimeException | UnsatisfiedLinkError runtimeFailure) {
+                if (!semanticDescriptor.enabled()) throw runtimeFailure;
+                GpuCheckedSemanticRuntime.fallback(
+                        "GPU semantic initialization failed: "
+                                + runtimeFailure.getMessage());
+                ir = baselineIR;
+                semanticDescriptor = GpuCheckedSemanticDescriptor
+                        .runtimeFallback("GPU semantic initialization failed: "
+                                + runtimeFailure.getMessage());
+                restoreBaselineLivenessLabels(state);
+                GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
+                        encoded.heap.length + ir.constantHeap().length, ir,
+                        plan, semanticDescriptor);
+                GpuTlaCheckedFrontier.configureSemanticChecks(
+                        tool, plan, fpSet, liveCheck, ir,
+                        semanticDescriptor);
+                GpuTlaCheckedFrontier.loadInitial(encoded, state);
+            }
         } else {
             GpuTlaCheckedFrontier.appendInitial(encoded, ir);
         }
         initialStates++;
+    }
+
+    private static void initializeUnified(final TLCState state,
+            final CheckedValueEncoder.EncodedSemanticState encoded) {
+        try {
+            ir = GpuCheckedTlaSuccessorCompiler.compileActions(tool, state,
+                    tool.getActions(), tool.getInvariants(), tool.getImpliedActions(), liveCheck, true);
+            semanticDescriptor = GpuCheckedSemanticDescriptor.select(tool, plan, ir, encoded, liveCheck);
+            if (!semanticDescriptor.enabled()) {
+                throw new UnsupportedOperationException("unified canonical identity unavailable: "
+                        + semanticDescriptor.fallbackReason());
+            }
+            if (liveCheck != null && !semanticDescriptor.gpuLivenessLabels()) {
+                liveCheck.setGpuProvenFalseActionLabels(0L);
+            }
+            GpuCheckedSemanticRuntime.configureUnified(true);
+            GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
+                    encoded.heap.length + ir.constantHeap().length, ir, plan, semanticDescriptor);
+            GpuTlaCheckedFrontier.configureSemanticChecks(tool, plan, null, liveCheck, ir, semanticDescriptor);
+            GpuTlaCheckedFrontier.loadInitial(encoded, state);
+            GpuCheckedSemanticRuntime.activate();
+        } catch (RuntimeException | UnsatisfiedLinkError failure) {
+            GpuCheckedSemanticRuntime.fail("unified initialization failed: " + failure.getMessage());
+            throw failure;
+        }
+    }
+
+    private static void restoreBaselineLivenessLabels(final TLCState state) {
+        // Semantic compilation can update LiveCheck's discharged action masks.
+        // A rejected descriptor must restore the masks from the selected IR.
+        if (liveCheck != null) {
+            GpuCheckedTlaSuccessorCompiler.compileActions(tool, state,
+                    tool.getActions(), tool.getInvariants(), tool.getImpliedActions(), liveCheck);
+        }
     }
 
     public static void finishInitial() {
@@ -90,22 +195,32 @@ public final class GpuCheckedAutoFrontier {
     public static int step() {
         ensureReady();
         final long previousDepth = lastStats.length >= 4 ? lastStats[3] : -1L;
-        final int frontier = GpuTlaCheckedFrontier.step(ir);
-        lastStats = GpuTlaCheckedFrontier.stats();
-        checkStatus();
-        if (lastStats.length >= 4 && lastStats[3] <= previousDepth) {
-            throw new IllegalStateException(
-                    "checked-auto did not commit a BFS layer");
+        try {
+            final int frontier = GpuTlaCheckedFrontier.step(ir);
+            lastStats = GpuTlaCheckedFrontier.stats();
+            checkStatus();
+            if (lastStats.length >= 4 && lastStats[3] <= previousDepth) {
+                throw new IllegalStateException(
+                        "checked-auto did not commit a BFS layer");
+            }
+            return frontier;
+        } catch (RuntimeException failure) {
+            failActive(failure);
+            throw failure;
         }
-        return frontier;
     }
 
     public static int drain() {
         ensureReady();
-        final int frontier = GpuTlaCheckedFrontier.drain(ir);
-        lastStats = GpuTlaCheckedFrontier.stats();
-        checkStatus();
-        return frontier;
+        try {
+            final int frontier = GpuTlaCheckedFrontier.drain(ir);
+            lastStats = GpuTlaCheckedFrontier.stats();
+            checkStatus();
+            return frontier;
+        } catch (RuntimeException failure) {
+            failActive(failure);
+            throw failure;
+        }
     }
 
     private static void ensureReady() {
@@ -116,12 +231,23 @@ public final class GpuCheckedAutoFrontier {
 
     private static void checkStatus() {
         if (lastStats.length >= 5 && lastStats[4] != 0L) {
-            throw new IllegalStateException(
-                    "checked-auto frontier capacity exceeded");
+            final String message = "checked-auto frontier capacity exceeded ("
+                    + GpuCheckedSemanticRuntime.describeStatus(1L) + ")";
+            failActive(new IllegalStateException(message));
+            throw new IllegalStateException(message);
         }
         if (lastStats.length >= 6 && lastStats[5] != 0L) {
-            throw new IllegalStateException(
-                    "checked-auto GPU status error: " + lastStats[5]);
+            final long status = lastStats[5];
+            final String message = "checked-auto GPU status error: "
+                    + GpuCheckedSemanticRuntime.describeStatus(status);
+            failActive(new IllegalStateException(message));
+            throw new IllegalStateException(message);
+        }
+    }
+
+    private static void failActive(final RuntimeException failure) {
+        if (GpuCheckedSemanticRuntime.isActive()) {
+            GpuCheckedSemanticRuntime.fail(failure.getMessage());
         }
     }
 
@@ -134,7 +260,13 @@ public final class GpuCheckedAutoFrontier {
     }
 
     public static String backendName() {
-        return "CHECKED_AUTO";
+        if (semanticDescriptor != null && semanticDescriptor.unified()) return "CHECKED_AUTO_UNIFIED";
+        return semanticDescriptor != null && semanticDescriptor.enabled()
+                ? "CHECKED_AUTO_GPU_SEMANTIC" : "CHECKED_AUTO";
+    }
+
+    public static boolean usesGpuSemanticBackend() {
+        return semanticDescriptor != null && semanticDescriptor.enabled();
     }
 
     public static String frontierMode() {

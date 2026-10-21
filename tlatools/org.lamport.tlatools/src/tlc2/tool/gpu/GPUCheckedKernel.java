@@ -1,9 +1,9 @@
 package tlc2.tool.gpu;
 
-/** JNI surface for the opt-in checked/extended GPU backend. */
+/** JNI surface for GPU semantics; symbols and kernels retain their existing implementation. */
 final class GPUCheckedKernel {
     static {
-        System.loadLibrary("tlc_gpu_checked");
+        System.loadLibrary("tlc_gpu_checked_semantic");
     }
 
     private GPUCheckedKernel() {
@@ -11,10 +11,25 @@ final class GPUCheckedKernel {
 
     static native long[] evalIR(long[] program, long[] heap, long[] currentRoots, long[] nextRoots);
     static native long[] fingerprintState(long[] heap, long[] roots);
+    static native long[] semanticValidationFingerprints(long[] heap, long[] roots,
+            int variableCount);
+    /** Device test hook; inserts artificial digest pairs into the active table. */
+    static native int[] semanticValidationVisitedIds(long[] fingerprints, long[] digests);
     static native long[] deduplicateFingerprints(long[] fingerprints);
     static native long[] expandSuccessors(long[] branchTable, long[] opTable, long[] exprProgram,
             long[] exprStarts, long[] exprLens, long[] heap, long[] currentRoots,
             int maxSuccessors);
+    static native void semanticBackendPrepare(boolean enabled,
+            int modelCount, int permutationCount, int[] permutationMap,
+            long[] modelStringIds, int[] modelTypes,
+            long[] stringIds, int[] stringTokens, int[] stringOffsets,
+            char[] stringChars,
+            long fpPolynomial, int visitedPageShift,
+            int invariantExprFirst, int[] invariantOrdinals,
+            int snapshotInvariantOrdinal, int opsVariable,
+            int noValModelIndex, int snapshotCacheEntries,
+            long operationFieldId, long keyFieldId, long valueFieldId,
+            long readStringId, long writeStringId);
     static native void genericFrontierInit(int maxStates, int varCount, int heapWords,
             int hashCapacity, int stackBytes, boolean gcEnabled, int gcThresholdPercent,
             int gcMaxSkippedLayers, int batchStates, int frontierMode,
@@ -56,5 +71,11 @@ final class GPUCheckedKernel {
     static native void csrCycleFilterFinish(long handle);
     static native int[] csrCycleFilterCandidates(long handle,
             long eaAction, long aeAction, long aeState);
+    static native int[] csrCycleFilterAcceptingCycle(long handle,
+            int tableauInitialCount, int[] tableauNextOffsets,
+            int[] tableauNextTargets, long[] tableauConsistency,
+            long[] tableauPromises, long allPromises,
+            long eaAction, long aeAction, long aeState,
+            int maxWitnessStates);
     static native void csrCycleFilterDestroy(long handle);
 }

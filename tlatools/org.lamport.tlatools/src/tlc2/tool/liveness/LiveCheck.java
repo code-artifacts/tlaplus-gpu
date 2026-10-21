@@ -218,6 +218,28 @@ public class LiveCheck implements ILiveCheck {
 	}
 
 	@Override
+	public boolean supportsUnifiedGpuEdges() {
+		if (!supportsGpuCsrEdges()) return false;
+		try {
+			new GpuHostCsrBuilder(solutions);
+			return true;
+		} catch (UnsupportedOperationException capacity) {
+			return false;
+		}
+	}
+
+	@Override
+	public void addNextUnifiedGpuEdges(final ITool tool, final TLCState[] sources,
+			final int[] sourceIds, final long[] sourceFingerprints,
+			final int[] sourceOrdinals, final TLCState[] targets,
+			final int[] targetIds, final boolean[] stuttering, final int depth) throws IOException {
+		final GpuHostCsrBuilder labels = new GpuHostCsrBuilder(solutions);
+		addNextGpuCsr(labels.build(tool, sources, sourceIds, sourceFingerprints,
+				sourceOrdinals, targets, targetIds, stuttering), depth,
+				labels.actionOffsets, labels.stateOffsets, labels.tableauMasks);
+	}
+
+	@Override
 	public boolean supportsGpuActionLabels() {
 		return true;
 	}
@@ -718,7 +740,37 @@ public class LiveCheck implements ILiveCheck {
 				gpuCsrDirectChecked = true;
 				return EC.NO_ERROR;
 			}
+			if (result == GpuDirectLiveCheck.Result.GPU_SEMANTIC_VIOLATION) {
+				final GpuDirectLiveCheck.Witness witness =
+						GpuDirectLiveCheck.consumeGpuSemanticWitness();
+				MP.printError(EC.TLC_TEMPORAL_PROPERTY_VIOLATED);
+				if (witness != null) {
+					System.out.println("GPU semantic counterexample: checker="
+							+ witness.checker + ", errorModel="
+							+ witness.errorModel + ", prefixStates="
+							+ witness.prefixLength + ", cycleStates="
+							+ witness.cycleLength + ", tableauNode="
+							+ witness.tableauNode);
+					for (int index = 0; index < witness.stableIds.length; index++) {
+						final String phase = index < witness.prefixLength
+								? "prefix" : "cycle";
+						System.out.println("  " + phase + "[" + index
+								+ "]: stableId=" + witness.stableIds[index]
+								+ ", fingerprint="
+								+ Long.toUnsignedString(witness.fingerprints[index]));
+					}
+				}
+				gpuCsrDirectChecked = true;
+				return EC.TLC_TEMPORAL_PROPERTY_VIOLATED;
+			}
 			if (result == GpuDirectLiveCheck.Result.VIOLATION) {
+				if (tlc2.tool.gpu.GpuCheckedSemanticRuntime.isUnified()) {
+					MP.printError(EC.TLC_TEMPORAL_PROPERTY_VIOLATED);
+					System.out.println("Unified CPU SCC: accepting cycle on the canonical-ID graph; "
+							+ "decoded TLC counterexample reconstruction is unavailable");
+					gpuCsrDirectChecked = true;
+					return EC.TLC_TEMPORAL_PROPERTY_VIOLATED;
+				}
 				System.out.println("GPU CSR direct liveness: accepting cycle found; "
 						+ "materializing TLC graph for the counterexample");
 			}

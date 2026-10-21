@@ -1,5 +1,11 @@
 # Checked-auto CSR liveness
 
+For the current unified mode, see [gpu-checked-unified.md](gpu-checked-unified.md).
+The CPU label path uses the same canonical-ID CSR as the native label path.
+Unified may move SCC to CPU on this graph, but never falls back to a second
+fingerprint-identified graph. The fallback/counterexample statements below
+describe the older explicit host compatibility mode.
+
 The checked-auto path keeps one shared, memory-mapped CSR graph and checks
 TLC's possible error models directly on stable state IDs. The historical
 `GpuTlaGenericFrontier` and `libtlc_gpu.so` are unchanged by these optimizations.
@@ -110,6 +116,12 @@ CoffeeCan keeps the whole-`Next` fairness fast path, so it does not run the
 additional coverage proof. Its compiled CoffeeCan32 IR, including all action
 and state-label layouts, is unchanged by this extension.
 No new full-state or per-branch graph materialization was added.
+
+For the separate KVStore initialization fix and projection-cache optimization
+on decoded symmetric states, see
+[Checked-auto KVStore optimization](gpu-checked-kvsnap-optimization.md).
+That extension retains CoffeeCan's compact CSR and GPU trim. KVStore's original
+symmetry configuration still uses the existing decoded liveness edge sidecar.
 
 ## Verification
 

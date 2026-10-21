@@ -1,6 +1,7 @@
 package tlc2.tool.liveness;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 
@@ -18,7 +19,8 @@ import tlc2.util.Context;
 public class GpuDirectLiveCheckTest {
     private static final String[] SETTINGS = {
         "tlc.gpu.checked.live.gpu.trim", "tlc.gpu.checked.live.direct",
-        "tlc.gpu.checked.live.direct.max.bytes", "tlc.gpu.checked.csr.file.grow.bytes"
+        "tlc.gpu.checked.live.direct.max.bytes", "tlc.gpu.checked.csr.file.grow.bytes",
+        "tlc.gpu.checked.live.scc", "tlc.gpu.checked.live.trim"
     };
     private final String[] previous = new String[SETTINGS.length];
 
@@ -37,6 +39,25 @@ public class GpuDirectLiveCheckTest {
             if (previous[i] == null) System.clearProperty(SETTINGS[i]);
             else System.setProperty(SETTINGS[i], previous[i]);
         }
+    }
+
+    @Test public void unifiedUsesCpuSccByDefaultWithoutChangingLegacyPlacement() {
+        System.clearProperty("tlc.gpu.checked.live.scc");
+        System.clearProperty("tlc.gpu.checked.live.trim");
+        assertEquals(false, GpuDirectLiveCheck.useGpuScc(true, true));
+        assertEquals(false, GpuDirectLiveCheck.useGpuTrim(true, false));
+        assertEquals(true, GpuDirectLiveCheck.useGpuScc(true, false));
+        assertEquals(true, GpuDirectLiveCheck.useGpuTrim(false, false));
+        assertEquals(false, GpuDirectLiveCheck.useGpuScc(false, false));
+    }
+
+    @Test public void gpuTrimCanFeedCpuSccAndGpuSccRemainsExplicitlySelectable() {
+        System.setProperty("tlc.gpu.checked.live.scc", "cpu");
+        System.setProperty("tlc.gpu.checked.live.trim", "gpu");
+        assertEquals(false, GpuDirectLiveCheck.useGpuScc(true, true));
+        assertEquals(true, GpuDirectLiveCheck.useGpuTrim(true, false));
+        System.setProperty("tlc.gpu.checked.live.scc", "gpu");
+        assertEquals(true, GpuDirectLiveCheck.useGpuScc(true, true));
     }
 
     @Test public void fairnessRejectsEnabledStutteringButKeepsDisabledStuttering() throws Exception {
@@ -170,6 +191,25 @@ public class GpuDirectLiveCheckTest {
         }
     }
 
+    @Test public void mapsDenseGpuWitnessVerticesBackToStableIds() throws Exception {
+        final Fixture f = new Fixture(2);
+        f.initial[0] = true;
+        f.targets[0] = new int[] { 1 };
+        f.actions[0] = new long[] { 0L };
+        try (GpuOffHeapCsrGraph graph = graph(f, new int[] { 0, 0 },
+                new int[] { 0, 0 }, new long[][] { new long[0] })) {
+            final GpuOffHeapCsrGraph.DirectView view = graph.directView();
+            final GpuDirectLiveCheck.Witness witness =
+                    new GpuDirectLiveCheck.Witness(0, 0,
+                            new int[] { 1, 1, 2, 0, 1, 2, 1 }, view);
+            assertArrayEquals(new int[] {
+                    stableId(0), stableId(1), stableId(0)
+            }, witness.stableIds);
+            assertArrayEquals(new long[] { 100L, 101L, 100L },
+                    witness.fingerprints);
+        }
+    }
+
     @Test public void handlesTheHighestActionAndTableauBits() throws Exception {
         final Fixture f = new Fixture(1);
         f.initial[0] = true;
@@ -184,6 +224,28 @@ public class GpuDirectLiveCheckTest {
                 tableau(pars, next, 64), new LNEven[0]), 64, 0,
                 new PossibleErrorModel(new int[] { 63 }, new int[0], new int[] { 63 }));
         assertCheck(f, solution, new long[64], GpuDirectLiveCheck.Result.VIOLATION);
+    }
+
+    @Test public void rejectsMalformedGpuWitnessHeaders() throws Exception {
+        final Fixture f = new Fixture(1);
+        f.initial[0] = true;
+        try (GpuOffHeapCsrGraph graph = graph(f, new int[] { 0, 0 },
+                new int[] { 0, 0 }, new long[][] { new long[0] })) {
+            final int[][] packets = {
+                {}, { 0 }, { 1, 0, 2, 0, 1, 1 },
+                { 1, 1, 1, 0, 1, 1 }, { 1, 1, 2, -1, 1, 1, 1 },
+                { 1, Integer.MAX_VALUE, 2, 0, 1, 1, 1 },
+                { 1, 1, 2, 0, 1, 1 }
+            };
+            for (int[] packet : packets) {
+                try {
+                    new GpuDirectLiveCheck.Witness(0, 0, packet, graph.directView());
+                    org.junit.Assert.fail("malformed device output cannot be a valid witness");
+                } catch (IllegalStateException expected) {
+                    assertEquals("invalid GPU semantic witness header", expected.getMessage());
+                }
+            }
+        }
     }
 
     @Test public void agreesWithFullProductTransitiveClosureOnRandomGraphs() throws Exception {

@@ -264,10 +264,6 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
             this.denseIds = denseIds;
         }
 
-        boolean usesIdentityStableIds() {
-            return identityStableIds;
-        }
-
         boolean usesDenseStableIdIndex() {
             return denseByStableId != null;
         }
@@ -300,6 +296,11 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
         long sourceFingerprint(final int vertex) {
             final Chunk chunk = chunk(vertex);
             return chunk.sourceFingerprint(ordinal(vertex));
+        }
+
+        int stableId(final int vertex) {
+            final Chunk chunk = chunk(vertex);
+            return chunk.sourceId(ordinal(vertex));
         }
 
         long sourceStateLabels(final int vertex) {

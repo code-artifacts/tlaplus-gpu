@@ -15,6 +15,7 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
     private static final Item STOP = new Item(null, -1);
 
     private final GpuCheckedSemanticSidecar sidecar;
+    private final boolean semanticLibrary;
     private final BlockingQueue<Item> queue;
     private final Thread consumer;
     private final Object completion = new Object();
@@ -31,6 +32,7 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
                     "GPU CSR pipeline requires compact liveness metadata");
         }
         this.sidecar = sidecar;
+        this.semanticLibrary = GpuCheckedNativeBackend.usesSemanticLibrary();
         this.queue = new ArrayBlockingQueue<Item>(Math.max(2,
                 Integer.getInteger("tlc.gpu.checked.csr.ring.slots", 2)));
         this.consumer = new Thread(this::consume,
@@ -135,9 +137,9 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
         if (error != null) throw error;
     }
 
-    private static void release(final ByteBuffer packet) {
+    private void release(final ByteBuffer packet) {
         final int slot = (int) packet.getLong(2 * Long.BYTES);
-        GPUCheckedKernel.genericFrontierReleaseCsrBuffer(slot);
+        GpuCheckedNativeBackend.releaseCsrBuffer(semanticLibrary, slot);
     }
 
     static void validateHeader(final ByteBuffer packet) {

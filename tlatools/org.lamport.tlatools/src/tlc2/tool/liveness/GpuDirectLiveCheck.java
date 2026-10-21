@@ -5,12 +5,78 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 
 import tlc2.tool.gpu.GpuCsrCycleFilter;
+import tlc2.tool.gpu.GpuCheckedSemanticRuntime;
 
 /** Checks TLC's error models on one shared CSR, with implicit tableau edges. */
 final class GpuDirectLiveCheck {
-    enum Result { NO_ERROR, VIOLATION, UNSUPPORTED }
+    enum Result { NO_ERROR, VIOLATION, GPU_SEMANTIC_VIOLATION, UNSUPPORTED }
+
+    private static volatile Witness gpuSemanticWitness;
+
+    static final class Witness {
+        final int checker;
+        final int errorModel;
+        final int prefixLength;
+        final int cycleLength;
+        final int tableauNode;
+        final int[] stableIds;
+        final long[] fingerprints;
+
+        Witness(final int checker, final int errorModel,
+                final int[] packet,
+                final GpuOffHeapCsrGraph.DirectView view) {
+            if (packet == null || packet.length < 4 || packet[0] != 1
+                    || packet[1] <= 0 || packet[2] <= 1 || packet[3] < 0
+                    || 4L + packet[1] + packet[2] != packet.length) {
+                throw new IllegalStateException("invalid GPU semantic witness header");
+            }
+            this.checker = checker;
+            this.errorModel = errorModel;
+            this.prefixLength = packet[1];
+            this.cycleLength = packet[2];
+            this.tableauNode = packet[3];
+            final int[] vertices = Arrays.copyOfRange(packet, 4,
+                    packet.length);
+            this.stableIds = new int[vertices.length];
+            this.fingerprints = new long[vertices.length];
+            for (int index = 0; index < vertices.length; index++) {
+                final int vertex = vertices[index];
+                if (!view.contains(vertex)) {
+                    throw new IllegalStateException(
+                            "GPU semantic witness references unknown dense vertex "
+                            + vertex);
+                }
+                stableIds[index] = view.stableId(vertex);
+                fingerprints[index] = view.sourceFingerprint(vertex);
+            }
+        }
+    }
+
+    static Witness consumeGpuSemanticWitness() {
+        final Witness witness = gpuSemanticWitness;
+        gpuSemanticWitness = null;
+        return witness;
+    }
 
     private GpuDirectLiveCheck() { }
+
+    static boolean useGpuScc(final boolean active, final boolean unified) {
+        if (!active) return false;
+        if (!unified) return true;
+        final String placement = System.getProperty("tlc.gpu.checked.live.scc", "auto");
+        if ("gpu".equalsIgnoreCase(placement)) return true;
+        if ("cpu".equalsIgnoreCase(placement) || "auto".equalsIgnoreCase(placement)) return false;
+        throw new IllegalArgumentException("live.scc must be auto, cpu or gpu");
+    }
+
+    static boolean useGpuTrim(final boolean unified, final boolean gpuScc) {
+        if (!unified) return true;
+        final String placement = System.getProperty("tlc.gpu.checked.live.trim", "auto");
+        if ("gpu".equalsIgnoreCase(placement)) return true;
+        if ("cpu".equalsIgnoreCase(placement)) return false;
+        if ("auto".equalsIgnoreCase(placement)) return gpuScc;
+        throw new IllegalArgumentException("live.trim must be auto, cpu or gpu");
+    }
 
     static Result check(final GpuOffHeapCsrGraph graph,
             final OrderOfSolution[] solutions) {
@@ -53,6 +119,12 @@ final class GpuDirectLiveCheck {
         int discharged = 0;
         int emptyTableaux = 0;
         try (CycleFilter filter = new CycleFilter(view, budget)) {
+            boolean gpuSemantic = filter.gpu != null && useGpuScc(
+                    GpuCheckedSemanticRuntime.isActive(), GpuCheckedSemanticRuntime.isUnified());
+            if (GpuCheckedSemanticRuntime.isActive() && !GpuCheckedSemanticRuntime.isUnified()
+                    && !gpuSemantic) {
+                return unsupported("GPU semantic liveness workspace is unavailable");
+            }
             for (int checker = 0; checker < solutions.length; checker++) {
                 final OrderOfSolution solution = solutions[checker];
                 if (solution.hasTableau() && solution.getTableau().size() == 0) {
@@ -62,13 +134,46 @@ final class GpuDirectLiveCheck {
                 final Tableau tableau = new Tableau(solution,
                         graph.tableauNodeMasks(checker));
                 long[] reachable = null;
+                int errorModel = 0;
                 for (PossibleErrorModel pem : solution.getPems()) {
+                    final int currentErrorModel = errorModel++;
                     final long ea = mask(pem.EAAction, actionOffsets[checker]);
                     final long aa = mask(pem.AEAction, actionOffsets[checker]);
                     final long as = mask(pem.AEState, stateOffsets[checker]);
                     if (((ea | aa) & provenFalseActions) != 0L) {
                         discharged++;
                         continue;
+                    }
+                    if (gpuSemantic) {
+                        final int[] witness = filter.gpu.acceptingCycle(
+                                tableau.initialCount, tableau.nextOffsets,
+                                tableau.nextTargets, tableau.consistency,
+                                tableau.promises, tableau.allPromises,
+                                ea, aa, as, Integer.getInteger(
+                                        "tlc.gpu.checked.live.gpu.max.witness.states",
+                                        1048576));
+                        if (witness == null) {
+                            if (!GpuCheckedSemanticRuntime.isUnified()) {
+                                return unsupported("GPU semantic SCC/tableau workspace or witness capacity exceeded");
+                            }
+                            // SCC placement may change; graph identity and label ownership do not.
+                            gpuSemantic = false;
+                        } else if (witness.length == 0
+                                || (witness[0] != 0 && witness[0] != 1)
+                                || (witness[0] == 0 && witness.length != 1)) {
+                            return unsupported("invalid GPU semantic SCC result header");
+                        } else if (witness[0] == 1) {
+                            gpuSemanticWitness = new Witness(checker,
+                                    currentErrorModel, witness, view);
+                            System.out.println("GPU semantic liveness: accepting SCC "
+                                    + "and lasso recovered on device, checker="
+                                    + checker + ", prefixStates=" + witness[1]
+                                    + ", cycleStates=" + witness[2]);
+                            return Result.GPU_SEMANTIC_VIOLATION;
+                        } else {
+                            discharged++;
+                            continue;
+                        }
                     }
                     final int[] candidates = filter.candidates(ea, aa, as);
                     candidateVisits += candidates.length;
@@ -97,6 +202,7 @@ final class GpuDirectLiveCheck {
                     + ", dischargedPEMs=" + discharged
                     + ", candidateVisits=" + candidateVisits
                     + ", trim=" + (filter.gpu != null ? "gpu" : "cpu")
+                    + ", scc=" + (gpuSemantic ? "gpu" : "cpu")
                     + ", seconds=" + (System.nanoTime() - started) / 1.0e9);
             return Result.NO_ERROR;
         } catch (CapacityExceeded capacity) {
@@ -105,6 +211,11 @@ final class GpuDirectLiveCheck {
     }
 
     private static Result unsupported(final String reason) {
+        if (GpuCheckedSemanticRuntime.isActive()) {
+            final String message = "active GPU semantic liveness failed: " + reason;
+            GpuCheckedSemanticRuntime.fail(message);
+            throw new IllegalStateException(message);
+        }
         System.out.println("GPU CSR direct liveness fallback: " + reason);
         return Result.UNSUPPORTED;
     }
@@ -161,6 +272,8 @@ final class GpuDirectLiveCheck {
         final long[] consistency;
         final long[] promises;
         final long allPromises;
+        final int[] nextOffsets;
+        final int[] nextTargets;
 
         Tableau(final OrderOfSolution solution, final long[] masks) {
             final TBGraph graph = solution.getTableau();
@@ -168,6 +281,7 @@ final class GpuDirectLiveCheck {
             initialCount = graph == null ? 1 : graph.getInitCnt();
             consistency = graph == null ? new long[] { 0L } : masks;
             next = new int[width][];
+            nextOffsets = new int[width + 1];
             nextMasks = new long[width];
             promises = new long[width];
             final int promiseCount = solution.getPromises().length;
@@ -175,6 +289,7 @@ final class GpuDirectLiveCheck {
             for (int q = 0; q < width; q++) {
                 final TBGraphNode node = graph == null ? null : graph.getNode(q);
                 next[q] = new int[node == null ? 1 : node.nextSize()];
+                nextOffsets[q + 1] = nextOffsets[q] + next[q].length;
                 for (int i = 0; i < next[q].length; i++) {
                     next[q][i] = node == null ? 0 : node.nextAt(i).getIndex();
                     nextMasks[q] |= 1L << next[q][i];
@@ -184,6 +299,11 @@ final class GpuDirectLiveCheck {
                         promises[q] |= 1L << p;
                     }
                 }
+            }
+            nextTargets = new int[nextOffsets[width]];
+            for (int q = 0; q < width; q++) {
+                System.arraycopy(next[q], 0, nextTargets, nextOffsets[q],
+                        next[q].length);
             }
         }
 
@@ -379,7 +499,10 @@ final class GpuDirectLiveCheck {
         CycleFilter(final GpuOffHeapCsrGraph.DirectView view, final long budget) {
             this.view = view;
             this.budget = budget;
-            gpu = GpuCsrCycleFilter.open(view.vertexCount(), (int) view.edgeCount());
+            final boolean gpuScc = useGpuScc(GpuCheckedSemanticRuntime.isActive(),
+                    GpuCheckedSemanticRuntime.isUnified());
+            gpu = gpuScc || useGpuTrim(GpuCheckedSemanticRuntime.isUnified(), gpuScc)
+                    ? GpuCsrCycleFilter.open(view.vertexCount(), (int) view.edgeCount()) : null;
             if (gpu != null) {
                 try { upload(); } catch (RuntimeException | Error failure) {
                     gpu.close();
@@ -408,6 +531,7 @@ final class GpuDirectLiveCheck {
                 rows.putLong(position + 8, view.sourceStateLabels(source));
                 rows.putLong(position + 16, view.selfActionLabels(source));
                 rows.putInt(position + 24, view.hasSelfLoop(source) ? 1 : 0);
+                rows.putInt(position + 28, view.isInitial(source) ? 1 : 0);
                 for (int edge = first; edge < limit; edge++) {
                     final int offset = edgeBatch++ * 16;
                     edges.putInt(offset, target(view, source, edge) - 1);

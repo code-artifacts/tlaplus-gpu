@@ -15,11 +15,15 @@ import tlc2.tool.gpu.GpuCheckedExecutionPlan.Requirement;
 
 public class GpuCheckedExecutionPlanTest {
     private String previousProfile;
+    private String previousSemanticBackend;
 
     @Before
     public void rememberProfile() {
         previousProfile = System.getProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY);
+        previousSemanticBackend = System.getProperty(
+                GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY);
         System.clearProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY);
+        System.clearProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY);
     }
 
     @After
@@ -28,6 +32,13 @@ public class GpuCheckedExecutionPlanTest {
             System.clearProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY);
         } else {
             System.setProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY, previousProfile);
+        }
+        if (previousSemanticBackend == null) {
+            System.clearProperty(
+                    GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY);
+        } else {
+            System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY,
+                    previousSemanticBackend);
         }
     }
 
@@ -68,6 +79,27 @@ public class GpuCheckedExecutionPlanTest {
             fail("expected checked-auto to reject state/action constraints");
         } catch (UnsupportedOperationException expected) {
             assertTrue(expected.getMessage().contains("state/action constraints"));
+        }
+    }
+
+    @Test
+    public void legacyProfileDoesNotImplicitlyRequestUnifiedSemantics() {
+        assertFalse(GpuCheckedExecutionPlan.isGpuSemanticBackendRequested());
+        System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY,
+                "gpu");
+        assertTrue(GpuCheckedExecutionPlan.isGpuSemanticBackendRequested());
+    }
+
+    @Test
+    public void invalidSemanticBackendDoesNotSilentlyChangeTheOldPath() {
+        System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY,
+                "gup");
+        try {
+            GpuCheckedExecutionPlan.isGpuSemanticBackendRequested();
+            fail("expected an invalid semantic backend to be rejected");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains(
+                    "unknown checked GPU semantic backend"));
         }
     }
 }

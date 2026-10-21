@@ -31,6 +31,7 @@ import tlc2.value.impl.BoolValue;
 import tlc2.value.impl.Enumerable;
 import tlc2.value.impl.IntValue;
 import tlc2.value.impl.LazyValue;
+import tlc2.value.impl.MethodValue;
 import tlc2.value.impl.OpValue;
 import tlc2.value.impl.StringValue;
 import tlc2.value.impl.Value;
@@ -38,6 +39,8 @@ import tlc2.value.impl.ValueEnumeration;
 import util.UniqueString;
 
 public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
+    private static final ThreadLocal<Boolean> SEMANTIC_EXTENSIONS =
+            new ThreadLocal<Boolean>();
     private final ITool tool;
     private final Context context;
     private final OpDeclNode[] vars;
@@ -362,6 +365,17 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
 
         final int opcode = BuiltInOPs.getOpCode(op.getName());
         final String opName = op.getName().toString();
+        if (semanticExtensionsEnabled()
+                && op.getKind() == ASTConstants.UserDefinedOpKind
+                && "SetToSeq".equals(opName)) {
+            if (!GpuCheckedSemanticSpecializations.isSetToSeq(tool, op, context)) {
+                throw unsupported("SetToSeq does not match the bounded GPU specialization");
+            }
+            requireArity(args, 1, "SetToSeq");
+            compileExpr(args[0]);
+            builder.emit(GpuCheckedTlaIR.OP_SET_TO_SEQ);
+            return;
+        }
         if ("/=".equals(opName)) {
             requireArity(args, 2, "/=");
             compileExpr(args[0]);
@@ -491,6 +505,13 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         }
         if (op.getKind() == ASTConstants.UserDefinedOpKind) {
             final Object resolved = tool.lookup(op, context, false);
+            final boolean sequenceDefinition = resolved instanceof MethodValue
+                    && ((MethodValue) resolved).getMethod().getDeclaringClass() == tlc2.module.Sequences.class
+                    && ((MethodValue) resolved).getMethod().getName().equals(opName)
+                    && ("Head".equals(opName) || "Tail".equals(opName) || "Append".equals(opName));
+            if (resolved instanceof OpValue && !sequenceDefinition) {
+                throw unsupported("Java operator has no GPU implementation: " + opName);
+            }
             if (resolved instanceof IValue && !(resolved instanceof OpValue)) {
                 if (args.length != 0) {
                     throw unsupported("configured value is applied as an operator: " + node);
@@ -640,6 +661,21 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
             compileConstant(node);
             return;
         }
+    }
+
+    static boolean pushSemanticExtensions(final boolean enabled) {
+        final boolean previous = semanticExtensionsEnabled();
+        SEMANTIC_EXTENSIONS.set(Boolean.valueOf(enabled));
+        return previous;
+    }
+
+    static void restoreSemanticExtensions(final boolean previous) {
+        if (previous) SEMANTIC_EXTENSIONS.set(Boolean.TRUE);
+        else SEMANTIC_EXTENSIONS.remove();
+    }
+
+    private static boolean semanticExtensionsEnabled() {
+        return Boolean.TRUE.equals(SEMANTIC_EXTENSIONS.get());
     }
 
     private void compileIfThenElse(final ExprOrOpArgNode[] args) {
@@ -1366,28 +1402,29 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
     }
 
     private boolean hasRuntimeBinding(final SemanticNode node) {
-        return hasRuntimeBinding(node, context);
+        return hasRuntimeBinding(node, context, false);
     }
 
-    private boolean hasRuntimeBinding(final SemanticNode node, final Context lexicalContext) {
+    private boolean hasRuntimeBinding(final SemanticNode node, final Context lexicalContext,
+            final boolean resolveConstantValues) {
         if (node == null) return false;
         if (node.getKind() == ASTConstants.SubstInKind) {
             final SubstInNode substitution = (SubstInNode) node;
             return hasRuntimeBinding(substitution.getBody(),
-                    withSubstitutions(lexicalContext, substitution.getSubsts()));
+                    withSubstitutions(lexicalContext, substitution.getSubsts()), resolveConstantValues);
         }
         if (node.getKind() == ASTConstants.APSubstInKind) {
             final APSubstInNode substitution = (APSubstInNode) node;
             return hasRuntimeBinding(substitution.getBody(),
-                    withSubstitutions(lexicalContext, substitution.getSubsts()));
+                    withSubstitutions(lexicalContext, substitution.getSubsts()), resolveConstantValues);
         }
         if (node.getKind() == ASTConstants.LetInKind) {
-            return hasRuntimeBinding(((LetInNode) node).getBody(), lexicalContext);
+            return hasRuntimeBinding(((LetInNode) node).getBody(), lexicalContext, resolveConstantValues);
         }
         if (node.getKind() == ASTConstants.AtNodeKind) return true;
         if (node.getKind() != ASTConstants.OpApplKind) {
             if (node instanceof SymbolNode) {
-                return hasRuntimeSymbol((SymbolNode) node, lexicalContext);
+                return hasRuntimeSymbol((SymbolNode) node, lexicalContext, resolveConstantValues);
             }
             return false;
         }
@@ -1397,23 +1434,23 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         if (op.getKind() == ASTConstants.FormalParamKind
                 || op.getKind() == ASTConstants.BoundSymbolKind
                 || op.getKind() == ASTConstants.ConstantDeclKind) {
-            if (hasRuntimeSymbol(op, lexicalContext)) return true;
+            if (hasRuntimeSymbol(op, lexicalContext, resolveConstantValues)) return true;
         }
         if (op.getKind() == ASTConstants.UserDefinedOpKind) {
             final Object bound = lexicalContext.lookup(op);
             if (bound instanceof LazyValue) {
                 final LazyValue lazy = (LazyValue) bound;
-                return hasRuntimeBinding(lazy.expr, lazy.con);
+                return hasRuntimeBinding(lazy.expr, lazy.con, resolveConstantValues);
             }
             if (bound instanceof GpuSubstitution) {
                 final GpuSubstitution substitution = (GpuSubstitution) bound;
-                return hasRuntimeBinding(substitution.expression, substitution.context);
+                return hasRuntimeBinding(substitution.expression, substitution.context, resolveConstantValues);
             }
             if (bound instanceof IValue) return false;
             final OpDefNode def = (OpDefNode) op;
             if (!isDirectOperator(op)) {
                 final Context opContext = tool.getOpContext(def, appl.getArgs(), lexicalContext, true);
-                if (hasRuntimeBinding(def.getBody(), opContext)) return true;
+                if (hasRuntimeBinding(def.getBody(), opContext, resolveConstantValues)) return true;
             }
         }
         // Bounded domains are stored separately from getArgs() in the SANY
@@ -1423,27 +1460,29 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         final ExprNode[] bounds = appl.getBdedQuantBounds();
         if (bounds != null) {
             for (ExprNode bound : bounds) {
-                if (hasRuntimeBinding(bound, lexicalContext)) return true;
+                if (hasRuntimeBinding(bound, lexicalContext, resolveConstantValues)) return true;
             }
         }
         for (ExprOrOpArgNode arg : appl.getArgs()) {
-            if (hasRuntimeBinding(arg, lexicalContext)) return true;
+            if (hasRuntimeBinding(arg, lexicalContext, resolveConstantValues)) return true;
         }
         return false;
     }
 
-    private boolean hasRuntimeSymbol(final SymbolNode symbol, final Context lexicalContext) {
+    private boolean hasRuntimeSymbol(final SymbolNode symbol, final Context lexicalContext,
+            final boolean resolveConstantValues) {
         if (symbol.getKind() == ASTConstants.VariableDeclKind) {
             return varIndex.containsKey(symbol.getName());
         }
-        final Object bound = lexicalContext.lookup(symbol);
+        final Object bound = resolveConstantValues && symbol.getKind() == ASTConstants.ConstantDeclKind
+                ? tool.lookup(symbol, lexicalContext, false) : lexicalContext.lookup(symbol);
         if (bound instanceof LazyValue) {
             final LazyValue lazy = (LazyValue) bound;
-            return hasRuntimeBinding(lazy.expr, lazy.con);
+            return hasRuntimeBinding(lazy.expr, lazy.con, resolveConstantValues);
         }
         if (bound instanceof GpuSubstitution) {
             final GpuSubstitution substitution = (GpuSubstitution) bound;
-            return hasRuntimeBinding(substitution.expression, substitution.context);
+            return hasRuntimeBinding(substitution.expression, substitution.context, resolveConstantValues);
         }
         if (bound instanceof IValue) return false;
         if (locals.contains(symbol)) return true;
@@ -1485,7 +1524,10 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
     }
 
     private void compileConstant(final SemanticNode expr) {
-        if (expr instanceof ExprOrOpArgNode && ((ExprOrOpArgNode) expr).getLevel() > 0) {
+        // Validate substituted runtime expressions before evaluating an empty
+        // state, without changing the existing quantifier lowering decisions.
+        if ((expr instanceof ExprOrOpArgNode && ((ExprOrOpArgNode) expr).getLevel() > 0)
+                || hasRuntimeBinding(expr, context, true)) {
             throw unsupported("unsupported non-constant expression for first GPU IR compiler: " + expr);
         }
         final IValue value = tool.eval(expr, context);

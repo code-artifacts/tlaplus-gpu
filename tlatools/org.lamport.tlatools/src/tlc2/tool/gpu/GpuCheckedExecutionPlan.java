@@ -13,6 +13,8 @@ import tlc2.tool.ITool;
 public final class GpuCheckedExecutionPlan {
     public static final String PROFILE_PROPERTY = "tlc.gpu.generic.execution.profile";
     public static final String REPORT_PROPERTY = "tlc.gpu.generic.execution.report";
+    public static final String SEMANTIC_BACKEND_PROPERTY =
+            "tlc.gpu.checked.semantic.backend";
 
     public enum Profile {
         LEGACY_FAST("legacy-fast"),
@@ -76,6 +78,21 @@ public final class GpuCheckedExecutionPlan {
 
     public static boolean isCheckedAutoRequested() {
         return configuredProfile() == Profile.CHECKED_AUTO;
+    }
+
+    public static boolean isGpuSemanticBackendRequested() {
+        final String value = System.getProperty(SEMANTIC_BACKEND_PROPERTY,
+                "unified").trim();
+        if ("unified".equalsIgnoreCase(value)) return isCheckedAutoRequested();
+        if (value.isEmpty() || "host".equalsIgnoreCase(value)) return false;
+        if ("gpu".equalsIgnoreCase(value)) return true;
+        throw new IllegalArgumentException("unknown checked GPU semantic backend '"
+                + value + "' (expected unified, host or gpu)");
+    }
+
+    public static boolean isUnifiedRequested() {
+        return isCheckedAutoRequested() && "unified".equalsIgnoreCase(
+                System.getProperty(SEMANTIC_BACKEND_PROPERTY, "unified").trim());
     }
 
     public static GpuCheckedExecutionPlan select(final ITool tool, final int initialStateCount,

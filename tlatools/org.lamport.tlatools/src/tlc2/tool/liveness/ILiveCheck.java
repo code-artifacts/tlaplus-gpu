@@ -82,6 +82,18 @@ public interface ILiveCheck {
 		return false;
 	}
 
+	default boolean supportsUnifiedGpuEdges() {
+		return false;
+	}
+
+	/** CPU labels on GPU-assigned canonical IDs; never inserts into a second visited set. */
+	default void addNextUnifiedGpuEdges(final ITool tool, final TLCState[] sources,
+			final int[] sourceIds, final long[] sourceFingerprints,
+			final int[] sourceOrdinals, final TLCState[] targets,
+			final int[] targetIds, final boolean[] stuttering, final int depth) throws IOException {
+		throw new UnsupportedOperationException("canonical-ID CPU edge labels are not supported");
+	}
+
 	/**
 	 * Returns whether this implementation can consume action-label bits that
 	 * were evaluated by a GPU while still receiving complete target states.

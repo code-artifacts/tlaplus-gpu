@@ -25,7 +25,8 @@ struct GpuCsrCycleWorkspace {
     bool ready;
     unsigned char* arena;
     cudaStream_t stream;
-    int *rowFirst, *rowLimit, *targets, *selfPresence, *incomingOffsets;
+    int *rowFirst, *rowLimit, *targets, *selfPresence, *initial,
+        *incomingOffsets;
     int *incomingSources, *incomingEdges, *inDegree, *outDegree;
     int *active, *protectedSelf, *frontier[2], *counts, *status;
     unsigned long long *stateLabels, *selfLabels, *actionLabels;
@@ -67,7 +68,7 @@ static void gpuCsrCycleInvalid(JNIEnv* env, const char* message) {
 __global__ void gpuCsrCycleUnpackRowsKernel(const unsigned char* packet,
         int first, int count, int edges, int* rowFirst, int* rowLimit,
         unsigned long long* states, unsigned long long* self, int* presence,
-        int* status) {
+        int* initial, int* status) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= count) return;
     const unsigned char* entry = packet + (size_t) row * 32;
@@ -84,6 +85,7 @@ __global__ void gpuCsrCycleUnpackRowsKernel(const unsigned char* packet,
     states[first + row] = *reinterpret_cast<const unsigned long long*>(entry + 8);
     self[first + row] = *reinterpret_cast<const unsigned long long*>(entry + 16);
     presence[first + row] = *reinterpret_cast<const int*>(entry + 24);
+    initial[first + row] = *reinterpret_cast<const int*>(entry + 28);
 }
 
 __global__ void gpuCsrCycleUnpackEdgesKernel(const unsigned char* packet,
@@ -121,19 +123,22 @@ __global__ void gpuCsrCycleDegreesKernel(int vertices, const int* first,
         const unsigned long long* states, const unsigned long long* self,
         const int* presence, unsigned long long ea, unsigned long long aa,
         unsigned long long as, int* inDegree, int* outDegree, int* active,
-        int* protectedSelf) {
+        int* protectedSelf, bool semanticEdges) {
     const int source = blockIdx.x * blockDim.x + threadIdx.x;
     if (source >= vertices) return;
     active[source] = 1;
     protectedSelf[source] = presence[source] != 0
-            && (self[source] & (ea | aa)) == (ea | aa)
-            && (states[source] & as) == as;
+            && (self[source] & (semanticEdges ? ea : (ea | aa)))
+                    == (semanticEdges ? ea : (ea | aa))
+            && (semanticEdges || (states[source] & as) == as);
     int degree = 0;
     for (int edge = first[source]; edge < limit[source]; edge++) {
         const int target = targets[edge];
         if (source != target && (actions[edge] & ea) == ea) {
             degree++;
             atomicAdd(inDegree + target, 1);
+        } else if (semanticEdges && source == target && (actions[edge] & ea) == ea) {
+            protectedSelf[source] = 1;
         }
     }
     outDegree[source] = degree;
@@ -220,6 +225,7 @@ Java_tlc2_tool_gpu_GPUCheckedKernel_csrCycleFilterCreate(JNIEnv* env, jclass,
     w->rowLimit = gpuCsrCycleSection<int>(w->arena, &offset, vertices);
     w->targets = gpuCsrCycleSection<int>(w->arena, &offset, edges);
     w->selfPresence = gpuCsrCycleSection<int>(w->arena, &offset, vertices);
+    w->initial = gpuCsrCycleSection<int>(w->arena, &offset, vertices);
     w->incomingOffsets = gpuCsrCycleSection<int>(w->arena, &offset, (size_t) vertices + 1);
     w->incomingSources = gpuCsrCycleSection<int>(w->arena, &offset, edges);
     w->incomingEdges = gpuCsrCycleSection<int>(w->arena, &offset, edges);
@@ -265,7 +271,8 @@ Java_tlc2_tool_gpu_GPUCheckedKernel_csrCycleFilterUpload(JNIEnv* env, jclass,
     if (rows) {
         gpuCsrCycleUnpackRowsKernel<<<(count + 127) / 128, 128, 0, w->stream>>>(
                 w->packet, first, count, w->edges, w->rowFirst, w->rowLimit,
-                w->stateLabels, w->selfLabels, w->selfPresence, w->status);
+                w->stateLabels, w->selfLabels, w->selfPresence, w->initial,
+                w->status);
     } else {
         gpuCsrCycleUnpackEdgesKernel<<<(count + 127) / 128, 128, 0, w->stream>>>(
                 w->packet, first, count, w->vertices, w->targets,
@@ -335,7 +342,7 @@ Java_tlc2_tool_gpu_GPUCheckedKernel_csrCycleFilterCandidates(JNIEnv* env, jclass
             w->vertices, w->rowFirst, w->rowLimit, w->targets, w->actionLabels,
             w->stateLabels, w->selfLabels, w->selfPresence,
             (unsigned long long) ea, (unsigned long long) aa, (unsigned long long) as,
-            w->inDegree, w->outDegree, w->active, w->protectedSelf);
+            w->inDegree, w->outDegree, w->active, w->protectedSelf, false);
     gpuCsrCycleSeedKernel<<<(w->vertices + 127) / 128, 128, 0, w->stream>>>(
             w->vertices, w->inDegree, w->outDegree, w->protectedSelf,
             w->active, w->frontier[0], w->counts);
@@ -380,6 +387,501 @@ Java_tlc2_tool_gpu_GPUCheckedKernel_csrCycleFilterCandidates(JNIEnv* env, jclass
     return result;
 }
 
+struct GpuSemanticLiveControl {
+    int vertices, edges, width, initialCount, productCount;
+    int maxWitness;
+    const int *rowFirst, *rowLimit, *targets, *selfPresence, *initial;
+    const unsigned long long *stateLabels, *selfLabels, *actionLabels;
+    const int *tableauOffsets, *tableauTargets;
+    const unsigned long long *consistency, *promises;
+    unsigned long long allPromises, ea, aa, as;
+    const int* active;
+    unsigned char *reachable, *onStack;
+    int *predecessor, *queue, *index, *low, *tarjanStack, *frames;
+    long long* cursors;
+    int *members, *componentStamp, *workPredecessor, *workStamp;
+    int* witness;
+};
+
+struct GpuSemanticLiveAllocation {
+    unsigned char* arena;
+    GpuSemanticLiveControl control;
+    GpuSemanticLiveAllocation() : arena(NULL) {
+        memset(&control, 0, sizeof(control));
+    }
+    ~GpuSemanticLiveAllocation() {
+        if (arena != NULL) cudaFree(arena);
+    }
+};
+
+__device__ __forceinline__ bool gpuSemanticLiveConsistent(
+        const GpuSemanticLiveControl& c, int vertex, int q) {
+    return vertex >= 0 && vertex < c.vertices && q >= 0 && q < c.width
+            && (c.stateLabels[vertex] & c.consistency[q])
+                    == c.consistency[q];
+}
+
+__device__ __forceinline__ long long gpuSemanticLiveLimit(
+        const GpuSemanticLiveControl& c, int product) {
+    const int vertex = product / c.width;
+    const int q = product - vertex * c.width;
+    const int baseEdges = c.rowLimit[vertex] - c.rowFirst[vertex]
+            + (c.selfPresence[vertex] != 0 ? 1 : 0);
+    return (long long) baseEdges
+            * (long long) (c.tableauOffsets[q + 1] - c.tableauOffsets[q]);
+}
+
+__device__ int gpuSemanticLiveSuccessor(
+        const GpuSemanticLiveControl& c, int product, long long ordinal,
+        bool filterEa, unsigned long long* labelsOut) {
+    const int vertex = product / c.width;
+    const int q = product - vertex * c.width;
+    const int nextCount = c.tableauOffsets[q + 1] - c.tableauOffsets[q];
+    if (nextCount <= 0) return -1;
+    const int baseOrdinal = (int) (ordinal / nextCount);
+    const int tableauOrdinal = (int) (ordinal % nextCount);
+    const int edge = c.rowFirst[vertex] + baseOrdinal;
+    const bool self = edge == c.rowLimit[vertex];
+    if (self && c.selfPresence[vertex] == 0) return -1;
+    const int target = self ? vertex : c.targets[edge];
+    const unsigned long long labels = self
+            ? c.selfLabels[vertex] : c.actionLabels[edge];
+    if (filterEa && (labels & c.ea) != c.ea) return -1;
+    const int targetQ = c.tableauTargets[
+            c.tableauOffsets[q] + tableauOrdinal];
+    if (!gpuSemanticLiveConsistent(c, target, targetQ)) return -1;
+    if (labelsOut != NULL) *labelsOut = labels;
+    return target * c.width + targetQ;
+}
+
+__device__ bool gpuSemanticLiveAppendPath(GpuSemanticLiveControl& c,
+        int start, int goal, int component, int* searchSerial,
+        int* outputCount) {
+    if (start == goal) return true;
+    const int serial = ++(*searchSerial);
+    int head = 0, tail = 0;
+    c.queue[tail++] = start;
+    c.workStamp[start] = serial;
+    c.workPredecessor[start] = -1;
+    while (head < tail && c.workStamp[goal] != serial) {
+        const int source = c.queue[head++];
+        const long long limit = gpuSemanticLiveLimit(c, source);
+        for (long long edge = 0; edge < limit; edge++) {
+            const int target = gpuSemanticLiveSuccessor(c, source, edge,
+                    true, NULL);
+            if (target < 0 || c.componentStamp[target] != component
+                    || c.workStamp[target] == serial) continue;
+            c.workStamp[target] = serial;
+            c.workPredecessor[target] = source;
+            c.queue[tail++] = target;
+            if (target == goal) break;
+        }
+    }
+    if (c.workStamp[goal] != serial) return false;
+    int length = 0;
+    for (int cursor = goal; cursor != start;
+            cursor = c.workPredecessor[cursor]) {
+        if (cursor < 0 || length >= c.productCount) return false;
+        c.frames[length++] = cursor;
+    }
+    for (int i = length - 1; i >= 0; i--) {
+        if (*outputCount >= c.maxWitness) return false;
+        c.witness[4 + (*outputCount)++] = c.frames[i] / c.width + 1;
+    }
+    return true;
+}
+
+__device__ bool gpuSemanticLiveRecover(GpuSemanticLiveControl& c,
+        int anchor, int component, int memberCount) {
+    int prefixLength = 0;
+    for (int cursor = anchor; cursor >= 0;
+            cursor = c.predecessor[cursor]) {
+        if (prefixLength >= c.productCount) return false;
+        c.frames[prefixLength++] = cursor;
+    }
+    int output = 0;
+    for (int i = prefixLength - 1; i >= 0; i--) {
+        if (output >= c.maxWitness) return false;
+        c.witness[4 + output++] = c.frames[i] / c.width + 1;
+    }
+    const int prefixOutput = output;
+    if (output >= c.maxWitness) return false;
+    c.witness[4 + output++] = anchor / c.width + 1;
+    int serial = 0;
+    for (int member = 0; member < memberCount; member++) {
+        const int target = c.members[member];
+        if (target == anchor) continue;
+        if (!gpuSemanticLiveAppendPath(c, anchor, target, component,
+                    &serial, &output)
+                || !gpuSemanticLiveAppendPath(c, target, anchor, component,
+                    &serial, &output)) return false;
+    }
+    unsigned long long missingActions = c.aa;
+    while (missingActions != 0ULL) {
+        const unsigned long long bit = missingActions
+                & (~missingActions + 1ULL);
+        int edgeSource = -1, edgeTarget = -1;
+        for (int member = 0; member < memberCount && edgeSource < 0;
+                member++) {
+            const int source = c.members[member];
+            const long long limit = gpuSemanticLiveLimit(c, source);
+            for (long long edge = 0; edge < limit; edge++) {
+                unsigned long long labels = 0ULL;
+                const int target = gpuSemanticLiveSuccessor(c, source,
+                        edge, true, &labels);
+                if (target >= 0 && c.componentStamp[target] == component
+                        && (labels & bit) != 0ULL) {
+                    edgeSource = source;
+                    edgeTarget = target;
+                    break;
+                }
+            }
+        }
+        if (edgeSource < 0
+                || !gpuSemanticLiveAppendPath(c, anchor, edgeSource,
+                    component, &serial, &output)) return false;
+        if (output >= c.maxWitness) return false;
+        c.witness[4 + output++] = edgeTarget / c.width + 1;
+        if (!gpuSemanticLiveAppendPath(c, edgeTarget, anchor, component,
+                    &serial, &output)) return false;
+        missingActions &= ~bit;
+    }
+    if (output == prefixOutput + 1) {
+        // A singleton accepting component necessarily has an enabled self-loop.
+        if (output >= c.maxWitness) return false;
+        c.witness[4 + output++] = anchor / c.width + 1;
+    }
+    c.witness[0] = 1;
+    c.witness[1] = prefixOutput;
+    c.witness[2] = output - prefixOutput;
+    c.witness[3] = anchor % c.width;
+    return true;
+}
+
+__global__ void gpuSemanticLiveCheckKernel(GpuSemanticLiveControl c) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    c.witness[0] = 0;
+    for (int product = 0; product < c.productCount; product++) {
+        c.reachable[product] = 0U;
+        c.predecessor[product] = -2;
+        c.index[product] = 0;
+        c.low[product] = 0;
+        c.onStack[product] = 0U;
+        c.componentStamp[product] = 0;
+        c.workStamp[product] = 0;
+    }
+
+    int head = 0, tail = 0;
+    for (int vertex = 0; vertex < c.vertices; vertex++) {
+        if (c.initial[vertex] == 0) continue;
+        for (int q = 0; q < c.initialCount; q++) {
+            if (!gpuSemanticLiveConsistent(c, vertex, q)) continue;
+            const int product = vertex * c.width + q;
+            if (c.reachable[product] != 0U) continue;
+            c.reachable[product] = 1U;
+            c.predecessor[product] = -1;
+            c.queue[tail++] = product;
+        }
+    }
+    while (head < tail) {
+        const int source = c.queue[head++];
+        const long long limit = gpuSemanticLiveLimit(c, source);
+        for (long long edge = 0; edge < limit; edge++) {
+            const int target = gpuSemanticLiveSuccessor(c, source, edge,
+                    false, NULL);
+            if (target < 0 || c.reachable[target] != 0U) continue;
+            c.reachable[target] = 1U;
+            c.predecessor[target] = source;
+            c.queue[tail++] = target;
+        }
+    }
+
+    int stackTop = 0, frameDepth = 0, serial = 0, component = 0;
+    for (int root = 0; root < c.productCount; root++) {
+        const int rootVertex = root / c.width;
+        if (c.index[root] != 0 || c.reachable[root] == 0U
+                || c.active[rootVertex] == 0
+                || !gpuSemanticLiveConsistent(c, rootVertex,
+                        root % c.width)) continue;
+        c.index[root] = c.low[root] = ++serial;
+        c.onStack[root] = 1U;
+        c.tarjanStack[stackTop++] = root;
+        c.frames[frameDepth] = root;
+        c.cursors[frameDepth++] = 0LL;
+        while (frameDepth > 0) {
+            const int frame = frameDepth - 1;
+            const int source = c.frames[frame];
+            const long long limit = gpuSemanticLiveLimit(c, source);
+            bool descended = false;
+            while (c.cursors[frame] < limit) {
+                const int target = gpuSemanticLiveSuccessor(c, source,
+                        c.cursors[frame]++, true, NULL);
+                if (target < 0 || c.reachable[target] == 0U
+                        || c.active[target / c.width] == 0) continue;
+                if (c.index[target] == 0) {
+                    c.index[target] = c.low[target] = ++serial;
+                    c.onStack[target] = 1U;
+                    c.tarjanStack[stackTop++] = target;
+                    c.frames[frameDepth] = target;
+                    c.cursors[frameDepth++] = 0LL;
+                    descended = true;
+                    break;
+                }
+                if (c.onStack[target] != 0U
+                        && c.index[target] < c.low[source]) {
+                    c.low[source] = c.index[target];
+                }
+            }
+            if (descended) continue;
+            frameDepth--;
+            if (frameDepth > 0) {
+                const int parent = c.frames[frameDepth - 1];
+                if (c.low[source] < c.low[parent]) c.low[parent] = c.low[source];
+            }
+            if (c.low[source] != c.index[source]) continue;
+            component++;
+            int memberCount = 0;
+            int member = -1;
+            do {
+                member = c.tarjanStack[--stackTop];
+                c.onStack[member] = 0U;
+                c.members[memberCount++] = member;
+                c.componentStamp[member] = component;
+            } while (member != source);
+            bool cycle = memberCount > 1;
+            unsigned long long states = 0ULL, actions = 0ULL,
+                    promises = 0ULL;
+            for (int i = 0; i < memberCount; i++) {
+                const int product = c.members[i];
+                states |= c.stateLabels[product / c.width];
+                promises |= c.promises[product % c.width];
+                const long long edgeLimit = gpuSemanticLiveLimit(c, product);
+                for (long long edge = 0; edge < edgeLimit; edge++) {
+                    unsigned long long labels = 0ULL;
+                    const int target = gpuSemanticLiveSuccessor(c, product,
+                            edge, true, &labels);
+                    if (target >= 0
+                            && c.componentStamp[target] == component) {
+                        actions |= labels;
+                        if (target == product) cycle = true;
+                    }
+                }
+            }
+            if (cycle && (states & c.as) == c.as
+                    && (actions & c.aa) == c.aa
+                    && (promises & c.allPromises) == c.allPromises) {
+                if (!gpuSemanticLiveRecover(c, source, component,
+                        memberCount)) c.witness[0] = -2;
+                return;
+            }
+        }
+    }
+}
+
+static bool gpuCsrCycleTrimActive(JNIEnv* env, GpuCsrCycleWorkspace* w,
+        unsigned long long ea, unsigned long long aa,
+        unsigned long long as) {
+    cudaError_t error = cudaMemsetAsync(w->inDegree, 0,
+            (size_t) w->vertices * sizeof(int), w->stream);
+    if (error == cudaSuccess) error = cudaMemsetAsync(w->counts, 0,
+            2 * sizeof(int), w->stream);
+    if (gpuCsrCycleError(env, error, "semantic degree initialization")) {
+        return false;
+    }
+    gpuCsrCycleDegreesKernel<<<(w->vertices + 127) / 128, 128, 0,
+            w->stream>>>(w->vertices, w->rowFirst, w->rowLimit, w->targets,
+            w->actionLabels, w->stateLabels, w->selfLabels, w->selfPresence,
+            ea, aa, as, w->inDegree, w->outDegree, w->active,
+            w->protectedSelf, true);
+    gpuCsrCycleSeedKernel<<<(w->vertices + 127) / 128, 128, 0,
+            w->stream>>>(w->vertices, w->inDegree, w->outDegree,
+            w->protectedSelf, w->active, w->frontier[0], w->counts);
+    int count = 0, slot = 0;
+    error = cudaMemcpyAsync(&count, w->counts, sizeof(int),
+            cudaMemcpyDeviceToHost, w->stream);
+    if (error == cudaSuccess) error = cudaStreamSynchronize(w->stream);
+    if (gpuCsrCycleError(env, error, "semantic trim seed")) return false;
+    while (count > 0) {
+        const int next = 1 - slot;
+        error = cudaMemsetAsync(w->counts + next, 0, sizeof(int), w->stream);
+        if (gpuCsrCycleError(env, error, "semantic trim reset")) return false;
+        gpuCsrCyclePropagateKernel<<<(count + 127) / 128, 128, 0,
+                w->stream>>>(w->frontier[slot], count, w->rowFirst,
+                w->rowLimit, w->targets, w->actionLabels,
+                w->incomingOffsets, w->incomingSources, w->incomingEdges,
+                ea, w->protectedSelf, w->active, w->inDegree, w->outDegree,
+                w->frontier[next], w->counts + next);
+        error = cudaMemcpyAsync(&count, w->counts + next, sizeof(int),
+                cudaMemcpyDeviceToHost, w->stream);
+        if (error == cudaSuccess) error = cudaStreamSynchronize(w->stream);
+        if (gpuCsrCycleError(env, error, "semantic trim")) return false;
+        slot = next;
+    }
+    return true;
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_tlc2_tool_gpu_GPUCheckedKernel_csrCycleFilterAcceptingCycle(
+        JNIEnv* env, jclass, jlong handle, jint initialCount,
+        jintArray nextOffsetsArray, jintArray nextTargetsArray,
+        jlongArray consistencyArray, jlongArray promisesArray,
+        jlong allPromises, jlong ea, jlong aa, jlong as,
+        jint maxWitnessStates) {
+    GpuCsrCycleWorkspace* w = reinterpret_cast<GpuCsrCycleWorkspace*>(handle);
+    if (w == NULL || !w->ready || nextOffsetsArray == NULL
+            || nextTargetsArray == NULL || consistencyArray == NULL
+            || promisesArray == NULL || maxWitnessStates <= 0
+            || maxWitnessStates > 0x7ffffffb) {
+        gpuCsrCycleInvalid(env, "invalid semantic liveness request");
+        return NULL;
+    }
+    const int width = env->GetArrayLength(consistencyArray);
+    const int promiseCount = env->GetArrayLength(promisesArray);
+    const int offsetCount = env->GetArrayLength(nextOffsetsArray);
+    const int targetCount = env->GetArrayLength(nextTargetsArray);
+    if (width <= 0 || width > 64 || promiseCount != width
+            || offsetCount != width + 1 || initialCount <= 0
+            || initialCount > width) {
+        gpuCsrCycleInvalid(env, "invalid semantic tableau dimensions");
+        return NULL;
+    }
+    std::vector<jint> offsets(offsetCount), targets(targetCount);
+    std::vector<jlong> consistency(width), promises(width);
+    env->GetIntArrayRegion(nextOffsetsArray, 0, offsetCount, offsets.data());
+    if (targetCount > 0) env->GetIntArrayRegion(nextTargetsArray, 0,
+            targetCount, targets.data());
+    env->GetLongArrayRegion(consistencyArray, 0, width, consistency.data());
+    env->GetLongArrayRegion(promisesArray, 0, width, promises.data());
+    bool valid = !env->ExceptionCheck() && offsets[0] == 0
+            && offsets[width] == targetCount;
+    for (int q = 0; valid && q < width; q++) {
+        valid = offsets[q] <= offsets[q + 1];
+    }
+    for (int i = 0; valid && i < targetCount; i++) {
+        valid = targets[i] >= 0 && targets[i] < width;
+    }
+    const long long productLong = (long long) w->vertices * width;
+    if (!valid || productLong <= 0 || productLong > 0x7fffffffLL) {
+        gpuCsrCycleInvalid(env, "semantic tableau product exceeds capacity");
+        return NULL;
+    }
+    if (!gpuCsrCycleTrimActive(env, w, (unsigned long long) ea,
+            (unsigned long long) aa, (unsigned long long) as)) return NULL;
+
+    const int product = (int) productLong;
+    size_t offset = 0;
+    const size_t bytes = (size_t) product * (2U * sizeof(unsigned char)
+            + 10U * sizeof(int) + sizeof(long long))
+            + (size_t) (width + 1 + targetCount) * sizeof(int)
+            + (size_t) width * 2U * sizeof(unsigned long long)
+            + (size_t) (maxWitnessStates + 4) * sizeof(int) + 512U;
+    size_t available = 0, total = 0;
+    cudaError_t error = cudaMemGetInfo(&available, &total);
+    if (gpuCsrCycleError(env, error, "semantic liveness capacity query")) {
+        return NULL;
+    }
+    if (bytes > available - available / 5U) {
+        jclass cls = env->FindClass("java/lang/OutOfMemoryError");
+        if (cls != NULL) env->ThrowNew(cls,
+                "GPU semantic tableau/SCC workspace exceeds available memory");
+        return NULL;
+    }
+    GpuSemanticLiveAllocation allocation;
+    error = cudaMalloc(&allocation.arena, bytes);
+    if (gpuCsrCycleError(env, error, "semantic liveness allocation")) {
+        return NULL;
+    }
+    GpuSemanticLiveControl& c = allocation.control;
+    c.vertices = w->vertices; c.edges = w->edges; c.width = width;
+    c.initialCount = initialCount; c.productCount = product;
+    c.maxWitness = maxWitnessStates;
+    c.rowFirst = w->rowFirst; c.rowLimit = w->rowLimit;
+    c.targets = w->targets; c.selfPresence = w->selfPresence;
+    c.initial = w->initial; c.stateLabels = w->stateLabels;
+    c.selfLabels = w->selfLabels; c.actionLabels = w->actionLabels;
+    c.active = w->active; c.allPromises = (unsigned long long) allPromises;
+    c.ea = (unsigned long long) ea; c.aa = (unsigned long long) aa;
+    c.as = (unsigned long long) as;
+#define GPU_SEMANTIC_LIVE_SECTION(field, type, count) \
+    c.field = gpuCsrCycleSection<type>(allocation.arena, &offset, (count))
+    GPU_SEMANTIC_LIVE_SECTION(reachable, unsigned char, product);
+    GPU_SEMANTIC_LIVE_SECTION(onStack, unsigned char, product);
+    GPU_SEMANTIC_LIVE_SECTION(predecessor, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(queue, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(index, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(low, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(tarjanStack, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(frames, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(cursors, long long, product);
+    GPU_SEMANTIC_LIVE_SECTION(members, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(componentStamp, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(workPredecessor, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(workStamp, int, product);
+    GPU_SEMANTIC_LIVE_SECTION(tableauOffsets, int, width + 1);
+    GPU_SEMANTIC_LIVE_SECTION(tableauTargets, int, targetCount);
+    GPU_SEMANTIC_LIVE_SECTION(consistency, unsigned long long, width);
+    GPU_SEMANTIC_LIVE_SECTION(promises, unsigned long long, width);
+    GPU_SEMANTIC_LIVE_SECTION(witness, int, maxWitnessStates + 4);
+#undef GPU_SEMANTIC_LIVE_SECTION
+    if (offset > bytes) {
+        gpuCsrCycleInvalid(env, "semantic liveness workspace layout overflow");
+        return NULL;
+    }
+    error = cudaMemcpyAsync(const_cast<int*>(c.tableauOffsets),
+            offsets.data(), (size_t) (width + 1) * sizeof(int),
+            cudaMemcpyHostToDevice, w->stream);
+    if (error == cudaSuccess && targetCount > 0) {
+        error = cudaMemcpyAsync(const_cast<int*>(c.tableauTargets),
+                targets.data(), (size_t) targetCount * sizeof(int),
+                cudaMemcpyHostToDevice, w->stream);
+    }
+    if (error == cudaSuccess) error = cudaMemcpyAsync(
+            const_cast<unsigned long long*>(c.consistency),
+            consistency.data(), (size_t) width * sizeof(unsigned long long),
+            cudaMemcpyHostToDevice, w->stream);
+    if (error == cudaSuccess) error = cudaMemcpyAsync(
+            const_cast<unsigned long long*>(c.promises), promises.data(),
+            (size_t) width * sizeof(unsigned long long),
+            cudaMemcpyHostToDevice, w->stream);
+    if (gpuCsrCycleError(env, error, "semantic tableau upload")) return NULL;
+    gpuSemanticLiveCheckKernel<<<1, 1, 0, w->stream>>>(c);
+    int header[4] = { -1, 0, 0, 0 };
+    error = cudaMemcpyAsync(header, c.witness, sizeof(header),
+            cudaMemcpyDeviceToHost, w->stream);
+    if (error == cudaSuccess) error = cudaStreamSynchronize(w->stream);
+    if (gpuCsrCycleError(env, error, "semantic tableau/SCC")) return NULL;
+    if (header[0] == -2) {
+        gpuCsrCycleInvalid(env,
+                "GPU semantic counterexample exceeds witness capacity");
+        return NULL;
+    }
+    if (header[0] != 0 && header[0] != 1) {
+        gpuCsrCycleInvalid(env, "invalid GPU semantic liveness result status");
+        return NULL;
+    }
+    if (header[0] == 0) {
+        jintArray none = env->NewIntArray(1);
+        const jint zero = 0;
+        if (none != NULL) env->SetIntArrayRegion(none, 0, 1, &zero);
+        return none;
+    }
+    const long long resultLong = 4LL + header[1] + header[2];
+    if (header[1] <= 0 || header[2] <= 1
+            || resultLong > maxWitnessStates + 4LL) {
+        gpuCsrCycleInvalid(env, "invalid GPU semantic liveness witness");
+        return NULL;
+    }
+    const int resultCount = (int) resultLong;
+    std::vector<jint> result(resultCount);
+    error = cudaMemcpy(result.data(), c.witness,
+            (size_t) resultCount * sizeof(int), cudaMemcpyDeviceToHost);
+    if (gpuCsrCycleError(env, error, "semantic witness download")) return NULL;
+    jintArray output = env->NewIntArray(resultCount);
+    if (output != NULL) env->SetIntArrayRegion(output, 0, resultCount,
+            result.data());
+    return output;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_tlc2_tool_gpu_GPUCheckedKernel_csrCycleFilterDestroy(JNIEnv*, jclass, jlong handle) {
     delete reinterpret_cast<GpuCsrCycleWorkspace*>(handle);
@@ -411,6 +913,88 @@ struct GpuTlaValueRef {
     const long long* heap;
     int offset;
 };
+
+// Opt-in semantic backend metadata.  Host vectors are populated by
+// semanticBackendPrepare and copied into checked-only device storage from
+// genericFrontierInit.  No symbol below is referenced by legacy-fast.
+static bool gSemanticPendingEnabled = false;
+static int gSemanticPendingModelCount = 0;
+static int gSemanticPendingPermutationCount = 0;
+static int gSemanticPendingPageShift = 20;
+static unsigned long long gSemanticPendingFpPolynomial = 0ULL;
+static int gSemanticPendingInvariantExprFirst = -1;
+static int gSemanticPendingSnapshotOrdinal = -1;
+static int gSemanticPendingOpsVariable = -1;
+static int gSemanticPendingNoValModel = -1;
+static int gSemanticPendingSnapshotCacheCapacity = 0;
+static unsigned long long gSemanticPendingOperationField = 0ULL;
+static unsigned long long gSemanticPendingKeyField = 0ULL;
+static unsigned long long gSemanticPendingValueField = 0ULL;
+static unsigned long long gSemanticPendingReadString = 0ULL;
+static unsigned long long gSemanticPendingWriteString = 0ULL;
+static std::vector<int> gSemanticPendingPermutations;
+static std::vector<unsigned long long> gSemanticPendingModelStrings;
+static std::vector<int> gSemanticPendingModelTypes;
+static std::vector<unsigned long long> gSemanticPendingStringIds;
+static std::vector<int> gSemanticPendingStringTokens;
+static std::vector<int> gSemanticPendingStringOffsets;
+static std::vector<unsigned short> gSemanticPendingStringChars;
+static std::vector<int> gSemanticPendingInvariantOrdinals;
+
+static int* gSemanticPermutationMap = NULL;
+static unsigned long long* gSemanticModelStrings = NULL;
+static int* gSemanticModelTypes = NULL;
+static unsigned long long* gSemanticStringIds = NULL;
+static int* gSemanticStringTokens = NULL;
+static int* gSemanticStringOffsets = NULL;
+static unsigned short* gSemanticStringChars = NULL;
+static int* gSemanticInvariantOrdinals = NULL;
+static unsigned long long** gSemanticVisitedKeyPages = NULL;
+static unsigned long long** gSemanticVisitedDigestPages = NULL;
+static int** gSemanticVisitedIdPages = NULL;
+static std::vector<unsigned long long*> gSemanticVisitedKeyPageHost;
+static std::vector<unsigned long long*> gSemanticVisitedDigestPageHost;
+static std::vector<int*> gSemanticVisitedIdPageHost;
+static int* gSemanticNextStableId = NULL;
+static unsigned long long* gSemanticSnapshotCacheKeys = NULL;
+static unsigned long long* gSemanticSnapshotCacheDigests = NULL;
+static int* gSemanticSnapshotCacheValues = NULL;
+
+__constant__ unsigned long long cSemanticFpTable[256];
+__device__ int dSemanticEnabled = 0;
+__device__ int dSemanticModelCount = 0;
+__device__ int dSemanticPermutationCount = 0;
+__device__ int dSemanticStringCount = 0;
+__device__ int dSemanticPageShift = 20;
+__device__ int dSemanticPageMask = (1 << 20) - 1;
+__device__ int dSemanticVisitedCapacity = 0;
+__device__ int dSemanticInvariantExprFirst = -1;
+__device__ int dSemanticInvariantCount = 0;
+__device__ int dSemanticSnapshotOrdinal = -1;
+__device__ int dSemanticOpsVariable = -1;
+__device__ int dSemanticNoValModel = -1;
+__device__ int dSemanticSnapshotCacheCapacity = 0;
+__device__ unsigned long long dSemanticFpPolynomial = 0ULL;
+__device__ unsigned long long dSemanticOperationField = 0ULL;
+__device__ unsigned long long dSemanticKeyField = 0ULL;
+__device__ unsigned long long dSemanticValueField = 0ULL;
+__device__ unsigned long long dSemanticReadString = 0ULL;
+__device__ unsigned long long dSemanticWriteString = 0ULL;
+__device__ int* dSemanticPermutationMap = NULL;
+__device__ unsigned long long* dSemanticModelStrings = NULL;
+__device__ int* dSemanticModelTypes = NULL;
+__device__ unsigned long long* dSemanticStringIds = NULL;
+__device__ int* dSemanticStringTokens = NULL;
+__device__ int* dSemanticStringOffsets = NULL;
+__device__ unsigned short* dSemanticStringChars = NULL;
+__device__ int* dSemanticInvariantOrdinals = NULL;
+__device__ unsigned long long** dSemanticVisitedKeyPages = NULL;
+__device__ unsigned long long** dSemanticVisitedDigestPages = NULL;
+__device__ int** dSemanticVisitedIdPages = NULL;
+__device__ int* dSemanticNextStableId = NULL;
+__device__ unsigned long long* dSemanticSnapshotCacheKeys = NULL;
+__device__ unsigned long long* dSemanticSnapshotCacheDigests = NULL;
+__device__ int* dSemanticSnapshotCacheValues = NULL;
 
 __host__ __device__ __forceinline__ int gpuTlaTag(long long header) {
     return (int) ((((unsigned long long) header) >> 56) & 0xffULL);
@@ -942,6 +1526,632 @@ __device__ __forceinline__ unsigned long long gpuTlaFingerprintDispatch(
     return gpuTlaShallowFingerprint(v, &fp) ? fp : gpuTlaFingerprint(v);
 }
 
+// A semantic reference can denote a heap value or one of the virtual values
+// used while normalizing intervals, tuple domains, and record field names.
+struct GpuSemanticRef {
+    const long long* heap;
+    int offset;
+    int permutation;
+    int virtualTag;
+    int virtualInt;
+    unsigned long long virtualString;
+};
+
+__device__ __forceinline__ GpuSemanticRef semanticHeapRef(
+        const long long* heap, int offset, int permutation) {
+    GpuSemanticRef ref;
+    ref.heap = heap;
+    ref.offset = offset;
+    ref.permutation = permutation;
+    ref.virtualTag = -1;
+    ref.virtualInt = 0;
+    ref.virtualString = 0ULL;
+    return ref;
+}
+
+__device__ __forceinline__ GpuSemanticRef semanticIntRef(int value) {
+    GpuSemanticRef ref;
+    ref.heap = NULL;
+    ref.offset = -1;
+    ref.permutation = 0;
+    ref.virtualTag = GPU_TLA_TAG_INT;
+    ref.virtualInt = value;
+    ref.virtualString = 0ULL;
+    return ref;
+}
+
+__device__ __forceinline__ GpuSemanticRef semanticStringRef(
+        unsigned long long value) {
+    GpuSemanticRef ref;
+    ref.heap = NULL;
+    ref.offset = -1;
+    ref.permutation = 0;
+    ref.virtualTag = GPU_TLA_TAG_STRING;
+    ref.virtualInt = 0;
+    ref.virtualString = value;
+    return ref;
+}
+
+__device__ __forceinline__ GpuSemanticRef semanticModelRef(
+        int modelIndex, int permutation) {
+    GpuSemanticRef ref;
+    ref.heap = NULL;
+    ref.offset = -1;
+    ref.permutation = permutation;
+    ref.virtualTag = GPU_TLA_TAG_MODEL;
+    ref.virtualInt = modelIndex;
+    ref.virtualString = 0ULL;
+    return ref;
+}
+
+__device__ __forceinline__ int semanticTag(const GpuSemanticRef& ref) {
+    return ref.virtualTag >= 0 ? ref.virtualTag
+            : gpuTlaTag(ref.heap[ref.offset]);
+}
+
+__device__ __forceinline__ int semanticArity(const GpuSemanticRef& ref) {
+    return ref.virtualTag >= 0 ? 0 : gpuTlaArity(ref.heap[ref.offset]);
+}
+
+__device__ __forceinline__ int semanticIntValue(const GpuSemanticRef& ref) {
+    return ref.virtualTag == GPU_TLA_TAG_INT ? ref.virtualInt
+            : gpuTlaSignedAux(ref.heap[ref.offset]);
+}
+
+__device__ __forceinline__ unsigned long long semanticStringId(
+        const GpuSemanticRef& ref) {
+    return ref.virtualTag == GPU_TLA_TAG_STRING ? ref.virtualString
+            : (unsigned long long) ref.heap[ref.offset + 1];
+}
+
+__device__ int semanticStringIndex(unsigned long long id) {
+    int low = 0;
+    int high = dSemanticStringCount;
+    while (low < high) {
+        const int mid = low + ((high - low) >> 1);
+        const unsigned long long candidate = dSemanticStringIds[mid];
+        if (candidate < id) low = mid + 1;
+        else high = mid;
+    }
+    return low < dSemanticStringCount && dSemanticStringIds[low] == id
+            ? low : -1;
+}
+
+__device__ bool semanticStringToken(unsigned long long id, int* token) {
+    const int index = semanticStringIndex(id);
+    if (index < 0) return false;
+    *token = dSemanticStringTokens[index];
+    return true;
+}
+
+__device__ bool semanticModel(const GpuSemanticRef& ref, int* index,
+        int* type, unsigned long long* stringId, int* token) {
+    if (semanticTag(ref) != GPU_TLA_TAG_MODEL) {
+        return false;
+    }
+    int model = ref.virtualTag == GPU_TLA_TAG_MODEL
+            ? ref.virtualInt : (int) ref.heap[ref.offset + 1];
+    if (model < 0 || model >= dSemanticModelCount) return false;
+    if (ref.permutation < 0
+            || ref.permutation >= dSemanticPermutationCount) return false;
+    model = dSemanticPermutationMap[
+            ref.permutation * dSemanticModelCount + model];
+    if (model < 0 || model >= dSemanticModelCount) return false;
+    *index = model;
+    *type = dSemanticModelTypes[model];
+    *stringId = dSemanticModelStrings[model];
+    return semanticStringToken(*stringId, token);
+}
+
+__device__ bool semanticCompare(const GpuSemanticRef& left,
+        const GpuSemanticRef& right, int depth, int* comparison);
+
+__device__ bool semanticSetNext(const GpuSemanticRef& set,
+        bool hasPrevious, const GpuSemanticRef& previous,
+        int depth, GpuSemanticRef* result) {
+    if (depth > 128) return false;
+    const int tag = semanticTag(set);
+    if (tag == GPU_TLA_TAG_INTERVAL) {
+        const int low = (int) set.heap[set.offset + 1];
+        const int high = (int) set.heap[set.offset + 2];
+        const long long value = hasPrevious
+                ? (long long) semanticIntValue(previous) + 1LL : (long long) low;
+        if (value < low || value > high) return false;
+        *result = semanticIntRef((int) value);
+        return true;
+    }
+    if (tag != GPU_TLA_TAG_SET_ENUM) return false;
+    const int arity = semanticArity(set);
+    bool found = false;
+    GpuSemanticRef best = semanticIntRef(0);
+    for (int i = 0; i < arity; i++) {
+        const GpuSemanticRef candidate = semanticHeapRef(set.heap,
+                (int) set.heap[set.offset + 1 + i], set.permutation);
+        int cmp = 0;
+        if (hasPrevious) {
+            if (!semanticCompare(candidate, previous, depth + 1, &cmp)) {
+                return false;
+            }
+            if (cmp <= 0) continue;
+        }
+        if (!found) {
+            best = candidate;
+            found = true;
+            continue;
+        }
+        if (!semanticCompare(candidate, best, depth + 1, &cmp)) return false;
+        if (cmp < 0) best = candidate;
+    }
+    if (found) *result = best;
+    return found;
+}
+
+__device__ bool semanticSetCardinality(const GpuSemanticRef& set,
+        int depth, int* cardinality) {
+    if (depth > 128) return false;
+    const int tag = semanticTag(set);
+    if (tag == GPU_TLA_TAG_INTERVAL) {
+        const int low = (int) set.heap[set.offset + 1];
+        const int high = (int) set.heap[set.offset + 2];
+        const long long size = high < low ? 0LL : (long long) high - low + 1LL;
+        if (size > 2147483647LL) return false;
+        *cardinality = (int) size;
+        return true;
+    }
+    if (tag != GPU_TLA_TAG_SET_ENUM) return false;
+    int count = 0;
+    for (int element = 0; element < semanticArity(set); element++) {
+        const GpuSemanticRef candidate = semanticHeapRef(set.heap,
+                (int) set.heap[set.offset + 1 + element], set.permutation);
+        bool duplicate = false;
+        for (int prior = 0; prior < element; prior++) {
+            const GpuSemanticRef other = semanticHeapRef(set.heap,
+                    (int) set.heap[set.offset + 1 + prior], set.permutation);
+            int comparison = 0;
+            if (!semanticCompare(candidate, other, depth + 1, &comparison)) return false;
+            if (comparison == 0) { duplicate = true; break; }
+        }
+        if (!duplicate) count++;
+    }
+    *cardinality = count;
+    return true;
+}
+
+__device__ bool semanticRecordPair(const GpuSemanticRef& record,
+        int ordinal, GpuSemanticRef* name, GpuSemanticRef* value);
+
+__device__ bool semanticFunctionPair(const GpuSemanticRef& function,
+        int ordinal, int depth, GpuSemanticRef* domain,
+        GpuSemanticRef* value) {
+    if (depth > 128) return false;
+    const int tag = semanticTag(function);
+    const int arity = semanticArity(function);
+    if (ordinal < 0 || ordinal >= arity) return false;
+    if (tag == GPU_TLA_TAG_RECORD) {
+        return semanticRecordPair(function, ordinal, domain, value);
+    }
+    if (tag == GPU_TLA_TAG_TUPLE) {
+        *domain = semanticIntRef(ordinal + 1);
+        *value = semanticHeapRef(function.heap,
+                (int) function.heap[function.offset + 1 + ordinal],
+                function.permutation);
+        return true;
+    }
+    if (tag != GPU_TLA_TAG_FCN_RCD) return false;
+    const unsigned int kind = gpuTlaAux(function.heap[function.offset]);
+    if (kind == GPU_TLA_FCN_DOMAIN_INTERVAL) {
+        *domain = semanticIntRef(
+                (int) function.heap[function.offset + 1] + ordinal);
+        *value = semanticHeapRef(function.heap,
+                (int) function.heap[function.offset + 3 + ordinal],
+                function.permutation);
+        return true;
+    }
+    if (kind != GPU_TLA_FCN_DOMAIN_EXPLICIT) return false;
+    bool havePrevious = false;
+    GpuSemanticRef previous = semanticIntRef(0);
+    int selected = -1;
+    for (int rank = 0; rank <= ordinal; rank++) {
+        bool found = false;
+        GpuSemanticRef best = semanticIntRef(0);
+        selected = -1;
+        for (int i = 0; i < arity; i++) {
+            const GpuSemanticRef candidate = semanticHeapRef(function.heap,
+                    (int) function.heap[function.offset + 1 + i],
+                    function.permutation);
+            int cmp = 0;
+            if (havePrevious) {
+                if (!semanticCompare(candidate, previous, depth + 1, &cmp)) {
+                    return false;
+                }
+                if (cmp <= 0) continue;
+            }
+            if (!found) {
+                found = true;
+                best = candidate;
+                selected = i;
+            } else {
+                if (!semanticCompare(candidate, best, depth + 1, &cmp)) {
+                    return false;
+                }
+                if (cmp < 0) {
+                    best = candidate;
+                    selected = i;
+                }
+            }
+        }
+        if (!found) return false;
+        previous = best;
+        havePrevious = true;
+    }
+    *domain = previous;
+    *value = semanticHeapRef(function.heap,
+            (int) function.heap[function.offset + 1 + arity + selected],
+            function.permutation);
+    return true;
+}
+
+__device__ bool semanticRecordPair(const GpuSemanticRef& record,
+        int ordinal, GpuSemanticRef* name, GpuSemanticRef* value) {
+    if (semanticTag(record) != GPU_TLA_TAG_RECORD) return false;
+    const int arity = semanticArity(record);
+    if (ordinal < 0 || ordinal >= arity) return false;
+    int previousToken = 0;
+    bool havePrevious = false;
+    int selected = -1;
+    unsigned long long selectedId = 0ULL;
+    for (int rank = 0; rank <= ordinal; rank++) {
+        bool found = false;
+        int bestToken = 0;
+        for (int i = 0; i < arity; i++) {
+            const unsigned long long id = (unsigned long long)
+                    record.heap[record.offset + 1 + i];
+            int token = 0;
+            if (!semanticStringToken(id, &token)) return false;
+            if (havePrevious && token <= previousToken) continue;
+            if (!found || token < bestToken) {
+                found = true;
+                bestToken = token;
+                selected = i;
+                selectedId = id;
+            }
+        }
+        if (!found) return false;
+        previousToken = bestToken;
+        havePrevious = true;
+    }
+    *name = semanticStringRef(selectedId);
+    *value = semanticHeapRef(record.heap,
+            (int) record.heap[record.offset + 1 + arity + selected],
+            record.permutation);
+    return true;
+}
+
+__device__ bool semanticCompare(const GpuSemanticRef& left,
+        const GpuSemanticRef& right, int depth, int* comparison) {
+    if (depth > 128) return false;
+    const int leftTag = semanticTag(left);
+    const int rightTag = semanticTag(right);
+    const bool leftSet = leftTag == GPU_TLA_TAG_SET_ENUM
+            || leftTag == GPU_TLA_TAG_INTERVAL;
+    const bool rightSet = rightTag == GPU_TLA_TAG_SET_ENUM
+            || rightTag == GPU_TLA_TAG_INTERVAL;
+    const bool leftFcn = leftTag == GPU_TLA_TAG_TUPLE
+            || leftTag == GPU_TLA_TAG_FCN_RCD
+            || (leftTag == GPU_TLA_TAG_RECORD && rightTag == GPU_TLA_TAG_FCN_RCD);
+    const bool rightFcn = rightTag == GPU_TLA_TAG_TUPLE
+            || rightTag == GPU_TLA_TAG_FCN_RCD
+            || (rightTag == GPU_TLA_TAG_RECORD
+                && (leftTag == GPU_TLA_TAG_TUPLE || leftTag == GPU_TLA_TAG_FCN_RCD));
+    if (leftTag == GPU_TLA_TAG_MODEL || rightTag == GPU_TLA_TAG_MODEL) {
+        if (leftTag == GPU_TLA_TAG_MODEL && rightTag == GPU_TLA_TAG_MODEL) {
+            int li = 0, lt = 0, ltoken = 0;
+            int ri = 0, rt = 0, rtoken = 0;
+            unsigned long long ls = 0ULL, rs = 0ULL;
+            if (!semanticModel(left, &li, &lt, &ls, &ltoken)
+                    || !semanticModel(right, &ri, &rt, &rs, &rtoken)) {
+                return false;
+            }
+            if (lt != 0 && rt != 0 && lt != rt) return false;
+            *comparison = ltoken < rtoken ? -1 : (ltoken > rtoken ? 1 : 0);
+            return true;
+        }
+        const GpuSemanticRef& model = leftTag == GPU_TLA_TAG_MODEL
+                ? left : right;
+        int index = 0, type = 0, token = 0;
+        unsigned long long id = 0ULL;
+        if (!semanticModel(model, &index, &type, &id, &token)
+                || type != 0) return false;
+        *comparison = leftTag == GPU_TLA_TAG_MODEL ? -1 : 1;
+        return true;
+    }
+    if (leftSet || rightSet) {
+        if (!leftSet || !rightSet) return false;
+        int leftSize = 0, rightSize = 0;
+        if (!semanticSetCardinality(left, depth + 1, &leftSize)
+                || !semanticSetCardinality(right, depth + 1, &rightSize)) {
+            return false;
+        }
+        if (leftSize != rightSize) {
+            *comparison = leftSize < rightSize ? -1 : 1;
+            return true;
+        }
+        bool haveLeft = false, haveRight = false;
+        GpuSemanticRef lp = semanticIntRef(0), rp = semanticIntRef(0);
+        for (int i = 0; i < leftSize; i++) {
+            GpuSemanticRef ln, rn;
+            if (!semanticSetNext(left, haveLeft, lp, depth + 1, &ln)
+                    || !semanticSetNext(right, haveRight, rp, depth + 1, &rn)) {
+                return false;
+            }
+            int cmp = 0;
+            if (!semanticCompare(ln, rn, depth + 1, &cmp)) return false;
+            if (cmp != 0) {
+                *comparison = cmp;
+                return true;
+            }
+            lp = ln; rp = rn; haveLeft = true; haveRight = true;
+        }
+        *comparison = 0;
+        return true;
+    }
+    if (leftFcn || rightFcn) {
+        if (!leftFcn || !rightFcn) return false;
+        // RecordValue.compareTo first requires the other value's toRcd()
+        // conversion, even when the function cardinalities are different.
+        if (leftTag == GPU_TLA_TAG_RECORD) {
+            for (int element = 0; element < semanticArity(right); element++) {
+                GpuSemanticRef domain, child;
+                if (!semanticFunctionPair(right, element, depth + 1, &domain, &child)
+                        || semanticTag(domain) != GPU_TLA_TAG_STRING) return false;
+            }
+        }
+        const int leftSize = semanticArity(left);
+        const int rightSize = semanticArity(right);
+        if (leftSize != rightSize) {
+            *comparison = leftSize < rightSize ? -1 : 1;
+            return true;
+        }
+        for (int i = 0; i < leftSize; i++) {
+            GpuSemanticRef ld, lv, rd, rv;
+            if (!semanticFunctionPair(left, i, depth + 1, &ld, &lv)
+                    || !semanticFunctionPair(right, i, depth + 1, &rd, &rv)) {
+                return false;
+            }
+            int cmp = 0;
+            if (!semanticCompare(ld, rd, depth + 1, &cmp)) return false;
+            if (cmp != 0) { *comparison = cmp; return true; }
+        }
+        for (int i = 0; i < leftSize; i++) {
+            GpuSemanticRef ld, lv, rd, rv;
+            if (!semanticFunctionPair(left, i, depth + 1, &ld, &lv)
+                    || !semanticFunctionPair(right, i, depth + 1, &rd, &rv)) {
+                return false;
+            }
+            int cmp = 0;
+            if (!semanticCompare(lv, rv, depth + 1, &cmp)) return false;
+            if (cmp != 0) { *comparison = cmp; return true; }
+        }
+        *comparison = 0;
+        return true;
+    }
+    if (leftTag != rightTag) return false;
+    switch (leftTag) {
+    case GPU_TLA_TAG_NULL:
+        *comparison = 0;
+        return true;
+    case GPU_TLA_TAG_BOOL: {
+        const int l = (int) gpuTlaAux(left.heap[left.offset]);
+        const int r = (int) gpuTlaAux(right.heap[right.offset]);
+        *comparison = l < r ? -1 : (l > r ? 1 : 0);
+        return true;
+    }
+    case GPU_TLA_TAG_INT: {
+        const int l = semanticIntValue(left), r = semanticIntValue(right);
+        *comparison = l < r ? -1 : (l > r ? 1 : 0);
+        return true;
+    }
+    case GPU_TLA_TAG_STRING: {
+        int l = 0, r = 0;
+        if (!semanticStringToken(semanticStringId(left), &l)
+                || !semanticStringToken(semanticStringId(right), &r)) {
+            return false;
+        }
+        *comparison = l < r ? -1 : (l > r ? 1 : 0);
+        return true;
+    }
+    case GPU_TLA_TAG_RECORD: {
+        const int leftSize = semanticArity(left);
+        const int rightSize = semanticArity(right);
+        if (leftSize != rightSize) {
+            *comparison = leftSize < rightSize ? -1 : 1;
+            return true;
+        }
+        for (int i = 0; i < leftSize; i++) {
+            GpuSemanticRef ln, lv, rn, rv;
+            if (!semanticRecordPair(left, i, &ln, &lv)
+                    || !semanticRecordPair(right, i, &rn, &rv)) return false;
+            int cmp = 0;
+            if (!semanticCompare(ln, rn, depth + 1, &cmp)) return false;
+            if (cmp != 0) { *comparison = cmp; return true; }
+        }
+        for (int i = 0; i < leftSize; i++) {
+            GpuSemanticRef ln, lv, rn, rv;
+            if (!semanticRecordPair(left, i, &ln, &lv)
+                    || !semanticRecordPair(right, i, &rn, &rv)) return false;
+            int cmp = 0;
+            if (!semanticCompare(lv, rv, depth + 1, &cmp)) return false;
+            if (cmp != 0) { *comparison = cmp; return true; }
+        }
+        *comparison = 0;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+__device__ __forceinline__ unsigned long long semanticFpByte(
+        unsigned long long fp, unsigned int value, bool digest = false) {
+    if (digest) return (fp ^ (value & 0xffU)) * 0x100000001b3ULL;
+    return (fp >> 8) ^ cSemanticFpTable[(value ^ (unsigned int) fp) & 0xffU];
+}
+
+__device__ unsigned long long semanticFpInt(unsigned long long fp, int value,
+        bool digest = false) {
+    unsigned int x = (unsigned int) value;
+    for (int i = 0; i < 4; i++) {
+        fp = semanticFpByte(fp, x & 0xffU, digest);
+        x >>= 8;
+    }
+    return fp;
+}
+
+__device__ bool semanticFpString(unsigned long long fp,
+        unsigned long long id, unsigned long long* result, bool digest = false) {
+    const int index = semanticStringIndex(id);
+    if (index < 0) return false;
+    const int start = dSemanticStringOffsets[index];
+    const int limit = dSemanticStringOffsets[index + 1];
+    fp = semanticFpByte(fp, 3U, digest);
+    fp = semanticFpInt(fp, limit - start, digest);
+    for (int i = start; i < limit; i++) {
+        const unsigned int character = dSemanticStringChars[i];
+        fp = semanticFpByte(fp, character, digest);
+        if (digest) fp = semanticFpByte(fp, character >> 8, true);
+    }
+    *result = fp;
+    return true;
+}
+
+__device__ bool semanticValueFingerprint(const GpuSemanticRef& value,
+        unsigned long long fp, int depth, unsigned long long* result,
+        bool digest = false) {
+    if (depth > 128) return false;
+    const int tag = semanticTag(value);
+    switch (tag) {
+    case GPU_TLA_TAG_BOOL:
+        fp = semanticFpByte(fp, 0U, digest);
+        fp = semanticFpByte(fp, gpuTlaAux(value.heap[value.offset]) != 0
+                ? (unsigned int) 't' : (unsigned int) 'f', digest);
+        *result = fp;
+        return true;
+    case GPU_TLA_TAG_INT:
+        fp = semanticFpByte(fp, 1U, digest);
+        *result = semanticFpInt(fp, semanticIntValue(value), digest);
+        return true;
+    case GPU_TLA_TAG_STRING:
+        return semanticFpString(fp, semanticStringId(value), result, digest);
+    case GPU_TLA_TAG_MODEL: {
+        int index = 0, type = 0, token = 0;
+        unsigned long long id = 0ULL;
+        if (!semanticModel(value, &index, &type, &id, &token)) return false;
+        fp = semanticFpByte(fp, 21U, digest);
+        return semanticFpString(fp, id, result, digest);
+    }
+    case GPU_TLA_TAG_SET_ENUM:
+    case GPU_TLA_TAG_INTERVAL: {
+        int size = 0;
+        if (!semanticSetCardinality(value, depth + 1, &size)) return false;
+        fp = semanticFpByte(fp, 5U, digest);
+        fp = semanticFpInt(fp, size, digest);
+        bool havePrevious = false;
+        GpuSemanticRef previous = semanticIntRef(0);
+        for (int i = 0; i < size; i++) {
+            GpuSemanticRef next;
+            if (!semanticSetNext(value, havePrevious, previous,
+                    depth + 1, &next)
+                    || !semanticValueFingerprint(next, fp, depth + 1, &fp, digest)) {
+                return false;
+            }
+            previous = next;
+            havePrevious = true;
+        }
+        *result = fp;
+        return true;
+    }
+    case GPU_TLA_TAG_TUPLE:
+    case GPU_TLA_TAG_FCN_RCD: {
+        const int size = semanticArity(value);
+        fp = semanticFpByte(fp, 9U, digest);
+        fp = semanticFpInt(fp, size, digest);
+        for (int i = 0; i < size; i++) {
+            GpuSemanticRef domain, child;
+            if (!semanticFunctionPair(value, i, depth + 1,
+                    &domain, &child)
+                    || !semanticValueFingerprint(domain, fp, depth + 1, &fp, digest)
+                    || !semanticValueFingerprint(child, fp, depth + 1, &fp, digest)) {
+                return false;
+            }
+        }
+        *result = fp;
+        return true;
+    }
+    case GPU_TLA_TAG_RECORD: {
+        const int size = semanticArity(value);
+        fp = semanticFpByte(fp, 9U, digest);
+        fp = semanticFpInt(fp, size, digest);
+        for (int i = 0; i < size; i++) {
+            GpuSemanticRef name, child;
+            if (!semanticRecordPair(value, i, &name, &child)
+                    || !semanticValueFingerprint(name, fp, depth + 1, &fp, digest)
+                    || !semanticValueFingerprint(child, fp, depth + 1, &fp, digest)) {
+                return false;
+            }
+        }
+        *result = fp;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+__device__ bool semanticCanonicalFingerprint(const long long* heap,
+        const long long* roots, int varCount, unsigned long long* result,
+        unsigned long long* digest = NULL) {
+    if (!dSemanticEnabled || dSemanticPermutationCount <= 0
+            || varCount <= 0 || varCount > 128) return false;
+    int best = 0;
+    for (int permutation = 1; permutation < dSemanticPermutationCount;
+            permutation++) {
+        int stateCmp = 0;
+        for (int var = 0; var < varCount; var++) {
+            const GpuSemanticRef candidate = semanticHeapRef(heap,
+                    (int) roots[var], permutation);
+            const GpuSemanticRef current = semanticHeapRef(heap,
+                    (int) roots[var], best);
+            int cmp = 0;
+            if (!semanticCompare(candidate, current, 0, &cmp)) return false;
+            if (cmp != 0) {
+                stateCmp = cmp;
+                break;
+            }
+        }
+        if (stateCmp < 0) best = permutation;
+    }
+    unsigned long long fp = dSemanticFpPolynomial;
+    unsigned long long secondary = 0xcbf29ce484222325ULL;
+    for (int var = 0; var < varCount; var++) {
+        const GpuSemanticRef value = semanticHeapRef(heap, (int) roots[var], best);
+        if (!semanticValueFingerprint(value, fp, 0, &fp)) return false;
+        if (digest != NULL && !semanticValueFingerprint(value, secondary, 0,
+                &secondary, true)) return false;
+    }
+    *result = fp;
+    if (digest != NULL) *digest = secondary;
+    return true;
+}
+
+__device__ bool semanticCanonicalFingerprint32(const long long* heap,
+        const int* roots, int varCount, unsigned long long* result,
+        unsigned long long* digest = NULL) {
+    long long expanded[128];
+    if (varCount <= 0 || varCount > 128) return false;
+    for (int i = 0; i < varCount; i++) expanded[i] = roots[i];
+    return semanticCanonicalFingerprint(heap, expanded, varCount, result, digest);
+}
+
 
 
 static const int GPU_TLA_IR_LOAD_CONST = 1;
@@ -1013,6 +2223,7 @@ static const int GPU_TLA_IR_SELECT_SEQ_NEXT = 66;
 static const int GPU_TLA_IR_FCN_SET_MEMBER = 67;
 static const int GPU_TLA_IR_RECORD_ARITY_EQ = 68;
 static const int GPU_TLA_IR_RECORD_FIELD_MEMBER = 69;
+static const int GPU_TLA_IR_SET_TO_SEQ = 70;
 
 static const int GPU_TLA_IR_STATUS_OK = 0;
 static const int GPU_TLA_IR_STATUS_STACK_OVERFLOW = 1;
@@ -2503,6 +3714,56 @@ __device__ __noinline__ int gpuTlaEvalIrDevice(const long long* program, int pro
             }
             pc += 2;
             break;
+        case GPU_TLA_IR_SET_TO_SEQ:
+            if (!dSemanticEnabled) return GPU_TLA_IR_STATUS_BAD_OPCODE;
+            if (!gpuTlaPop(stack, &sp, &a) || a.kind != 0) {
+                return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
+            }
+            {
+                const GpuSemanticRef set = semanticHeapRef(
+                        a.ref.heap, a.ref.offset, 0);
+                int size = 0;
+                if (!semanticSetCardinality(set, 0, &size)) {
+                    return GPU_TLA_IR_STATUS_TYPE_ERROR;
+                }
+                if (size < 0 || size > 512) {
+                    return GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
+                }
+                int elements[512];
+                bool havePrevious = false;
+                GpuSemanticRef previous = semanticIntRef(0);
+                for (int i = 0; i < size; i++) {
+                    GpuSemanticRef next;
+                    if (!semanticSetNext(set, havePrevious, previous, 0, &next)) {
+                        return GPU_TLA_IR_STATUS_TYPE_ERROR;
+                    }
+                    if (next.virtualTag == GPU_TLA_TAG_INT) {
+                        GpuTlaValueRef materialized;
+                        if (!gpuTlaAllocInt(heap, heapTop, heapWords,
+                                next.virtualInt, &materialized)) {
+                            return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                        }
+                        elements[i] = materialized.offset;
+                    } else if (next.virtualTag < 0) {
+                        elements[i] = next.offset;
+                    } else {
+                        return GPU_TLA_IR_STATUS_TYPE_ERROR;
+                    }
+                    previous = next;
+                    havePrevious = true;
+                }
+                GpuTlaValueRef sequence;
+                if (!gpuTlaAllocTuple(heap, heapTop, heapWords,
+                        elements, size, &sequence)) {
+                    return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                }
+                if (!gpuTlaPush(stack, &sp,
+                        gpuTlaRefSlot(sequence.heap, sequence.offset))) {
+                    return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
+                }
+            }
+            pc += 2;
+            break;
         case GPU_TLA_IR_LEN:
             if (!gpuTlaPop(stack, &sp, &a)) return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
             if (a.kind != 0) return GPU_TLA_IR_STATUS_TYPE_ERROR;
@@ -3516,6 +4777,8 @@ static const int GPU_CHECKED_EDGE_RECORD_WORDS = 6;
 
 struct GpuCheckedEdgeControl {
     long long* records;
+    const long long* cachedSourceFingerprints;
+    const int* cachedSourceIds;
     int* roots;
     int* count;
     int* sourceSuccessorCounts;
@@ -3784,7 +5047,29 @@ static size_t genericResidentAllocationBytes(size_t* heapBytes, size_t* rootsByt
     *rootsBytes = maxStates * varCount * sizeof(int) * 2U;
     *scanBytes = maxStates * sizeof(int) * 2U;
     *frontierBytes = maxStates * sizeof(int) * 2U;
-    *visitedBytes = (size_t) gGenericHashCapacity * sizeof(unsigned long long);
+    if (gSemanticPendingEnabled) {
+        const size_t pageSize = (size_t) 1U << gSemanticPendingPageShift;
+        const size_t pageCount = ((size_t) gGenericHashCapacity
+                + pageSize - 1U) / pageSize;
+        *visitedBytes = sizeof(unsigned long long)
+                + (size_t) gGenericHashCapacity
+                        * (2U * sizeof(unsigned long long) + sizeof(int))
+                + pageCount * (2U * sizeof(unsigned long long*) + sizeof(int*))
+                + sizeof(int)
+                + (size_t) gSemanticPendingSnapshotCacheCapacity
+                        * (2U * sizeof(unsigned long long) + sizeof(int))
+                + gSemanticPendingPermutations.size() * sizeof(int)
+                + gSemanticPendingModelStrings.size() * sizeof(unsigned long long)
+                + gSemanticPendingModelTypes.size() * sizeof(int)
+                + gSemanticPendingStringIds.size() * sizeof(unsigned long long)
+                + gSemanticPendingStringTokens.size() * sizeof(int)
+                + gSemanticPendingStringOffsets.size() * sizeof(int)
+                + gSemanticPendingStringChars.size() * sizeof(unsigned short)
+                + gSemanticPendingInvariantOrdinals.size() * sizeof(int);
+    } else {
+        *visitedBytes = (size_t) gGenericHashCapacity
+                * sizeof(unsigned long long);
+    }
     return *heapBytes + *rootsBytes + *scanBytes + *frontierBytes + *visitedBytes;
 }
 
@@ -3944,7 +5229,249 @@ static void freeGpuSegmentedResources() {
     gGpuSegmentedDistinctCount = 0ULL;
 }
 
+static void freeSemanticRuntime() {
+    for (size_t i = 0; i < gSemanticVisitedKeyPageHost.size(); i++) {
+        if (gSemanticVisitedKeyPageHost[i]) {
+            cudaFree(gSemanticVisitedKeyPageHost[i]);
+        }
+    }
+    for (size_t i = 0; i < gSemanticVisitedIdPageHost.size(); i++) {
+        if (gSemanticVisitedIdPageHost[i]) {
+            cudaFree(gSemanticVisitedIdPageHost[i]);
+        }
+    }
+    for (size_t i = 0; i < gSemanticVisitedDigestPageHost.size(); i++) {
+        if (gSemanticVisitedDigestPageHost[i]) cudaFree(gSemanticVisitedDigestPageHost[i]);
+    }
+    gSemanticVisitedKeyPageHost.clear();
+    gSemanticVisitedDigestPageHost.clear();
+    gSemanticVisitedIdPageHost.clear();
+    if (gSemanticVisitedKeyPages) cudaFree(gSemanticVisitedKeyPages);
+    if (gSemanticVisitedDigestPages) cudaFree(gSemanticVisitedDigestPages);
+    if (gSemanticVisitedIdPages) cudaFree(gSemanticVisitedIdPages);
+    if (gSemanticNextStableId) cudaFree(gSemanticNextStableId);
+    if (gSemanticSnapshotCacheKeys) cudaFree(gSemanticSnapshotCacheKeys);
+    if (gSemanticSnapshotCacheDigests) cudaFree(gSemanticSnapshotCacheDigests);
+    if (gSemanticSnapshotCacheValues) cudaFree(gSemanticSnapshotCacheValues);
+    if (gSemanticPermutationMap) cudaFree(gSemanticPermutationMap);
+    if (gSemanticModelStrings) cudaFree(gSemanticModelStrings);
+    if (gSemanticModelTypes) cudaFree(gSemanticModelTypes);
+    if (gSemanticStringIds) cudaFree(gSemanticStringIds);
+    if (gSemanticStringTokens) cudaFree(gSemanticStringTokens);
+    if (gSemanticStringOffsets) cudaFree(gSemanticStringOffsets);
+    if (gSemanticStringChars) cudaFree(gSemanticStringChars);
+    if (gSemanticInvariantOrdinals) cudaFree(gSemanticInvariantOrdinals);
+    gSemanticVisitedKeyPages = NULL;
+    gSemanticVisitedDigestPages = NULL;
+    gSemanticVisitedIdPages = NULL;
+    gSemanticNextStableId = NULL;
+    gSemanticSnapshotCacheKeys = NULL;
+    gSemanticSnapshotCacheDigests = NULL;
+    gSemanticSnapshotCacheValues = NULL;
+    gSemanticPermutationMap = NULL;
+    gSemanticModelStrings = NULL;
+    gSemanticModelTypes = NULL;
+    gSemanticStringIds = NULL;
+    gSemanticStringTokens = NULL;
+    gSemanticStringOffsets = NULL;
+    gSemanticStringChars = NULL;
+    gSemanticInvariantOrdinals = NULL;
+    const int disabled = 0;
+    cudaMemcpyToSymbol(dSemanticEnabled, &disabled, sizeof(disabled));
+}
+
+template<typename T>
+static cudaError_t semanticCopyVector(T** target,
+        const std::vector<T>& source) {
+    *target = NULL;
+    if (source.empty()) return cudaSuccess;
+    cudaError_t error = cudaMalloc(target, source.size() * sizeof(T));
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(*target, source.data(),
+                source.size() * sizeof(T), cudaMemcpyHostToDevice);
+    }
+    return error;
+}
+
+static void semanticBuildFpTable(unsigned long long polynomial,
+        unsigned long long table[256]) {
+    unsigned long long powers[72];
+    unsigned long long value = 0x8000000000000000ULL;
+    for (int i = 0; i < 72; i++) {
+        powers[i] = value;
+        const unsigned long long mask = (value & 1ULL) != 0ULL
+                ? polynomial : 0ULL;
+        value = (value >> 1) ^ mask;
+    }
+    for (int byte = 0; byte < 256; byte++) {
+        unsigned long long entry = 0ULL;
+        for (int bit = 0; bit < 8; bit++) {
+            if ((byte & (1 << bit)) != 0) entry ^= powers[71 - bit];
+        }
+        table[byte] = entry;
+    }
+}
+
+static cudaError_t initializeSemanticRuntime() {
+    if (!gSemanticPendingEnabled) return cudaSuccess;
+    cudaError_t error = semanticCopyVector(&gSemanticPermutationMap,
+            gSemanticPendingPermutations);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticModelStrings, gSemanticPendingModelStrings);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticModelTypes, gSemanticPendingModelTypes);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticStringIds, gSemanticPendingStringIds);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticStringTokens, gSemanticPendingStringTokens);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticStringOffsets, gSemanticPendingStringOffsets);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticStringChars, gSemanticPendingStringChars);
+    if (error == cudaSuccess) error = semanticCopyVector(
+            &gSemanticInvariantOrdinals,
+            gSemanticPendingInvariantOrdinals);
+    if (error != cudaSuccess) return error;
+
+    const int pageShift = gSemanticPendingPageShift;
+    const int pageSize = 1 << pageShift;
+    const int pageCount = (int) (((size_t) gGenericHashCapacity + pageSize - 1) / pageSize);
+    gSemanticVisitedKeyPageHost.assign(pageCount, NULL);
+    gSemanticVisitedDigestPageHost.assign(pageCount, NULL);
+    gSemanticVisitedIdPageHost.assign(pageCount, NULL);
+    for (int page = 0; page < pageCount && error == cudaSuccess; page++) {
+        const int first = page * pageSize;
+        const int entries = std::min(pageSize,
+                gGenericHashCapacity - first);
+        error = cudaMalloc(&gSemanticVisitedKeyPageHost[page],
+                (size_t) entries * sizeof(unsigned long long));
+        if (error == cudaSuccess) {
+            error = cudaMemset(gSemanticVisitedKeyPageHost[page], 0,
+                    (size_t) entries * sizeof(unsigned long long));
+        }
+        if (error == cudaSuccess) {
+            error = cudaMalloc(&gSemanticVisitedDigestPageHost[page],
+                    (size_t) entries * sizeof(unsigned long long));
+        }
+        if (error == cudaSuccess) {
+            error = cudaMalloc(&gSemanticVisitedIdPageHost[page],
+                    (size_t) entries * sizeof(int));
+        }
+        if (error == cudaSuccess) {
+            error = cudaMemset(gSemanticVisitedIdPageHost[page], 0,
+                    (size_t) entries * sizeof(int));
+        }
+    }
+    if (error == cudaSuccess) error = cudaMalloc(&gSemanticVisitedKeyPages,
+            (size_t) pageCount * sizeof(unsigned long long*));
+    if (error == cudaSuccess) error = cudaMalloc(&gSemanticVisitedDigestPages,
+            (size_t) pageCount * sizeof(unsigned long long*));
+    if (error == cudaSuccess) error = cudaMalloc(&gSemanticVisitedIdPages,
+            (size_t) pageCount * sizeof(int*));
+    if (error == cudaSuccess) error = cudaMemcpy(gSemanticVisitedKeyPages,
+            gSemanticVisitedKeyPageHost.data(),
+            (size_t) pageCount * sizeof(unsigned long long*),
+            cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemcpy(gSemanticVisitedDigestPages,
+            gSemanticVisitedDigestPageHost.data(),
+            (size_t) pageCount * sizeof(unsigned long long*), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemcpy(gSemanticVisitedIdPages,
+            gSemanticVisitedIdPageHost.data(),
+            (size_t) pageCount * sizeof(int*), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMalloc(&gSemanticNextStableId,
+            sizeof(int));
+    if (error == cudaSuccess) error = cudaMemset(gSemanticNextStableId, 0,
+            sizeof(int));
+    if (error == cudaSuccess && gSemanticPendingSnapshotCacheCapacity > 0) {
+        error = cudaMalloc(&gSemanticSnapshotCacheKeys,
+                (size_t) gSemanticPendingSnapshotCacheCapacity
+                        * sizeof(unsigned long long));
+    }
+    if (error == cudaSuccess && gSemanticPendingSnapshotCacheCapacity > 0) {
+        error = cudaMalloc(&gSemanticSnapshotCacheDigests,
+                (size_t) gSemanticPendingSnapshotCacheCapacity * sizeof(unsigned long long));
+    }
+    if (error == cudaSuccess && gSemanticPendingSnapshotCacheCapacity > 0) {
+        error = cudaMalloc(&gSemanticSnapshotCacheValues,
+                (size_t) gSemanticPendingSnapshotCacheCapacity * sizeof(int));
+    }
+    if (error == cudaSuccess && gSemanticPendingSnapshotCacheCapacity > 0) {
+        error = cudaMemset(gSemanticSnapshotCacheKeys, 0,
+                (size_t) gSemanticPendingSnapshotCacheCapacity
+                        * sizeof(unsigned long long));
+    }
+    if (error == cudaSuccess && gSemanticPendingSnapshotCacheCapacity > 0) {
+        error = cudaMemset(gSemanticSnapshotCacheValues, 0,
+                (size_t) gSemanticPendingSnapshotCacheCapacity * sizeof(int));
+    }
+    if (error != cudaSuccess) return error;
+
+    unsigned long long fpTable[256];
+    semanticBuildFpTable(gSemanticPendingFpPolynomial, fpTable);
+    error = cudaMemcpyToSymbol(cSemanticFpTable, fpTable,
+            sizeof(fpTable));
+    const int enabled = 1;
+    const int stringCount = (int) gSemanticPendingStringIds.size();
+    const int pageMask = pageSize - 1;
+    const int invariantCount = (int)
+            gSemanticPendingInvariantOrdinals.size();
+#define SEMANTIC_SYMBOL_COPY(symbol, value) \
+    if (error == cudaSuccess) error = cudaMemcpyToSymbol(symbol, &(value), sizeof(value))
+    SEMANTIC_SYMBOL_COPY(dSemanticModelCount, gSemanticPendingModelCount);
+    SEMANTIC_SYMBOL_COPY(dSemanticPermutationCount,
+            gSemanticPendingPermutationCount);
+    SEMANTIC_SYMBOL_COPY(dSemanticStringCount, stringCount);
+    SEMANTIC_SYMBOL_COPY(dSemanticPageShift, pageShift);
+    SEMANTIC_SYMBOL_COPY(dSemanticPageMask, pageMask);
+    SEMANTIC_SYMBOL_COPY(dSemanticVisitedCapacity, gGenericHashCapacity);
+    SEMANTIC_SYMBOL_COPY(dSemanticInvariantExprFirst,
+            gSemanticPendingInvariantExprFirst);
+    SEMANTIC_SYMBOL_COPY(dSemanticInvariantCount, invariantCount);
+    SEMANTIC_SYMBOL_COPY(dSemanticSnapshotOrdinal,
+            gSemanticPendingSnapshotOrdinal);
+    SEMANTIC_SYMBOL_COPY(dSemanticOpsVariable,
+            gSemanticPendingOpsVariable);
+    SEMANTIC_SYMBOL_COPY(dSemanticNoValModel,
+            gSemanticPendingNoValModel);
+    SEMANTIC_SYMBOL_COPY(dSemanticSnapshotCacheCapacity,
+            gSemanticPendingSnapshotCacheCapacity);
+    SEMANTIC_SYMBOL_COPY(dSemanticFpPolynomial,
+            gSemanticPendingFpPolynomial);
+    SEMANTIC_SYMBOL_COPY(dSemanticOperationField,
+            gSemanticPendingOperationField);
+    SEMANTIC_SYMBOL_COPY(dSemanticKeyField, gSemanticPendingKeyField);
+    SEMANTIC_SYMBOL_COPY(dSemanticValueField, gSemanticPendingValueField);
+    SEMANTIC_SYMBOL_COPY(dSemanticReadString, gSemanticPendingReadString);
+    SEMANTIC_SYMBOL_COPY(dSemanticWriteString, gSemanticPendingWriteString);
+    SEMANTIC_SYMBOL_COPY(dSemanticPermutationMap, gSemanticPermutationMap);
+    SEMANTIC_SYMBOL_COPY(dSemanticModelStrings, gSemanticModelStrings);
+    SEMANTIC_SYMBOL_COPY(dSemanticModelTypes, gSemanticModelTypes);
+    SEMANTIC_SYMBOL_COPY(dSemanticStringIds, gSemanticStringIds);
+    SEMANTIC_SYMBOL_COPY(dSemanticStringTokens, gSemanticStringTokens);
+    SEMANTIC_SYMBOL_COPY(dSemanticStringOffsets, gSemanticStringOffsets);
+    SEMANTIC_SYMBOL_COPY(dSemanticStringChars, gSemanticStringChars);
+    SEMANTIC_SYMBOL_COPY(dSemanticInvariantOrdinals,
+            gSemanticInvariantOrdinals);
+    SEMANTIC_SYMBOL_COPY(dSemanticVisitedKeyPages,
+            gSemanticVisitedKeyPages);
+    SEMANTIC_SYMBOL_COPY(dSemanticVisitedDigestPages,
+            gSemanticVisitedDigestPages);
+    SEMANTIC_SYMBOL_COPY(dSemanticVisitedIdPages,
+            gSemanticVisitedIdPages);
+    SEMANTIC_SYMBOL_COPY(dSemanticNextStableId, gSemanticNextStableId);
+    SEMANTIC_SYMBOL_COPY(dSemanticSnapshotCacheKeys,
+            gSemanticSnapshotCacheKeys);
+    SEMANTIC_SYMBOL_COPY(dSemanticSnapshotCacheDigests,
+            gSemanticSnapshotCacheDigests);
+    SEMANTIC_SYMBOL_COPY(dSemanticSnapshotCacheValues,
+            gSemanticSnapshotCacheValues);
+    SEMANTIC_SYMBOL_COPY(dSemanticEnabled, enabled);
+#undef SEMANTIC_SYMBOL_COPY
+    return error;
+}
+
 static void freeGenericResidentGpu() {
+    freeSemanticRuntime();
     freeGpuSegmentedResources();
     freeGenericResidentProgram();
     if (gGenericHeap) cudaFree(gGenericHeap);
@@ -4124,11 +5651,142 @@ __device__ bool genericInsertFingerprint(unsigned long long* table,
     return genericFindOrInsertFingerprint(table, capacity, fp, overflow,
             &inserted) >= 0 && inserted;
 }
+
+__device__ __forceinline__ unsigned long long* semanticVisitedKeySlot(
+        int slot) {
+    return dSemanticVisitedKeyPages[slot >> dSemanticPageShift]
+            + (slot & dSemanticPageMask);
+}
+
+__device__ __forceinline__ int* semanticVisitedIdSlot(int slot) {
+    return dSemanticVisitedIdPages[slot >> dSemanticPageShift]
+            + (slot & dSemanticPageMask);
+}
+
+__device__ __forceinline__ unsigned long long* semanticVisitedDigestSlot(int slot) {
+    return dSemanticVisitedDigestPages[slot >> dSemanticPageShift]
+            + (slot & dSemanticPageMask);
+}
+
+// ID 0 is empty, -1 is reserved, and a positive ID publishes both keys.
+// A reserved slot is retried at the outer loop so the publishing lane can
+// finish its branch before any contender retries, including on pre-Volta GPUs.
+__device__ int semanticFindFingerprint(long fp, unsigned long long digest) {
+    const unsigned long long key = (unsigned long long) fp;
+    const unsigned long long hash = gpuTlaMix64(key);
+    int probe = 0;
+    int result = -1;
+    bool done = false;
+    while (!done && probe < dSemanticVisitedCapacity) {
+        const int slot = (int) ((hash + (unsigned long long) probe)
+                & (unsigned long long) (dSemanticVisitedCapacity - 1));
+        const int id = atomicAdd(semanticVisitedIdSlot(slot), 0);
+        if (id == 0) done = true;
+        else if (id > 0) {
+            if (atomicAdd(semanticVisitedKeySlot(slot), 0ULL) == key
+                    && atomicAdd(semanticVisitedDigestSlot(slot), 0ULL) == digest) {
+                result = id;
+                done = true;
+            } else probe++;
+        }
+    }
+    return result;
+}
+
+__device__ int semanticFindOrInsertFingerprint(long fp, unsigned long long digest,
+        int* overflow, bool* inserted) {
+    const unsigned long long key = (unsigned long long) fp;
+    const unsigned long long hash = gpuTlaMix64(key);
+    *inserted = false;
+    int probe = 0;
+    int result = -1;
+    bool done = false;
+    while (!done && probe < dSemanticVisitedCapacity) {
+        const int slot = (int) ((hash + (unsigned long long) probe)
+                & (unsigned long long) (dSemanticVisitedCapacity - 1));
+        int* idSlot = semanticVisitedIdSlot(slot);
+        const int id = atomicCAS(idSlot, 0, -1);
+        if (id == 0) {
+            result = atomicAdd(dSemanticNextStableId, 1) + 1;
+            atomicExch(semanticVisitedKeySlot(slot), key);
+            atomicExch(semanticVisitedDigestSlot(slot), digest);
+            __threadfence();
+            atomicExch(idSlot, result);
+            *inserted = true;
+            done = true;
+        } else if (id > 0) {
+            if (atomicAdd(semanticVisitedKeySlot(slot), 0ULL) == key
+                    && atomicAdd(semanticVisitedDigestSlot(slot), 0ULL) == digest) {
+                result = id;
+                done = true;
+            } else probe++;
+        }
+    }
+    if (result < 0) atomicExch(overflow, 1);
+    return result;
+}
+
+__device__ bool checkedStateFingerprint(const long long* heap,
+        const long long* roots, int varCount, unsigned long long* fp,
+        unsigned long long* digest) {
+    *digest = 0ULL;
+    if (dSemanticEnabled) {
+        return semanticCanonicalFingerprint(heap, roots, varCount, fp, digest);
+    }
+    *fp = gpuTlaStateFingerprint(heap, roots, varCount);
+    return true;
+}
+
+__device__ bool checkedStateFingerprint32(const long long* heap,
+        const int* roots, int varCount, unsigned long long* fp,
+        unsigned long long* digest) {
+    *digest = 0ULL;
+    if (dSemanticEnabled) {
+        return semanticCanonicalFingerprint32(heap, roots, varCount, fp, digest);
+    }
+    *fp = gpuTlaStateFingerprint32(heap, roots, varCount);
+    return true;
+}
+
+__device__ int checkedFindFingerprint(
+        const unsigned long long* table, int capacity, long fp, unsigned long long digest) {
+    if (dSemanticEnabled) return semanticFindFingerprint(fp, digest);
+    const int slot = genericFindFingerprint(table, capacity, fp);
+    return slot < 0 ? -1 : slot + 1;
+}
+
+__device__ int checkedFindOrInsertFingerprint(unsigned long long* table,
+        int capacity, long fp, unsigned long long digest, int* overflow, bool* inserted) {
+    if (dSemanticEnabled) {
+        return semanticFindOrInsertFingerprint(fp, digest, overflow, inserted);
+    }
+    const int slot = genericFindOrInsertFingerprint(table, capacity, fp,
+            overflow, inserted);
+    return slot < 0 ? -1 : slot + 1;
+}
 __global__ void gpuTlaFingerprintStateKernel(const long long* heap, const long long* roots,
         int varCount, unsigned long long* out) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         out[0] = gpuTlaStateFingerprint(heap, roots, varCount);
     }
+}
+
+__global__ void gpuSemanticValidationFingerprintsKernel(const long long* heap,
+        const long long* roots, int states, int vars,
+        unsigned long long* output, int* status) {
+    const int state = blockIdx.x * blockDim.x + threadIdx.x;
+    if (state >= states) return;
+    if (!semanticCanonicalFingerprint(heap, roots + (size_t) state * vars,
+            vars, output + state)) atomicExch(status, 1);
+}
+
+__global__ void gpuSemanticValidationVisitedKernel(const unsigned long long* fingerprints,
+        const unsigned long long* digests, int count, int* ids, int* overflow) {
+    const int state = blockIdx.x * blockDim.x + threadIdx.x;
+    if (state >= count) return;
+    bool inserted = false;
+    ids[state] = semanticFindOrInsertFingerprint((long) fingerprints[state],
+            digests[state], overflow, &inserted);
 }
 
 __global__ void gpuTlaDeduplicateFingerprintsKernel(const long long* fingerprints, int count,
@@ -4159,8 +5817,15 @@ __global__ void genericResidentLoadInitialKernel(const long long* heap, const lo
         atomicExch(overflow, 1);
         return;
     }
-    const unsigned long long fp = gpuTlaStateFingerprint(heap, roots, varCount);
-    if (!genericInsertFingerprint(visited, hashCapacity, (long) fp, overflow)) return;
+    unsigned long long fp = 0ULL;
+    unsigned long long digest = 0ULL;
+    if (!checkedStateFingerprint(heap, roots, varCount, &fp, &digest)) {
+        atomicExch(overflow, 1);
+        return;
+    }
+    bool inserted = false;
+    if (checkedFindOrInsertFingerprint(visited, hashCapacity, (long) fp, digest,
+            overflow, &inserted) < 0 || !inserted) return;
     for (int i = 0; i < varCount; i++) stateRoots[i] = (int) roots[i];
     current[0] = 0;
     *currentSize = 1;
@@ -4172,9 +5837,16 @@ __global__ void genericGpuAppendInitialKernel(const long long* heap, const int* 
         int* acceptedIndices, int* acceptedCount, int* overflow) {
     const int state = blockIdx.x * blockDim.x + threadIdx.x;
     if (state >= stateCount) return;
-    const unsigned long long fp = gpuTlaStateFingerprint32(
-            heap, roots + (size_t) state * varCount, varCount);
-    if (!genericInsertFingerprint(visited, hashCapacity, (long) fp, overflow)) return;
+    unsigned long long fp = 0ULL;
+    unsigned long long digest = 0ULL;
+    if (!checkedStateFingerprint32(heap,
+            roots + (size_t) state * varCount, varCount, &fp, &digest)) {
+        atomicExch(overflow, 1);
+        return;
+    }
+    bool inserted = false;
+    if (checkedFindOrInsertFingerprint(visited, hashCapacity, (long) fp, digest,
+            overflow, &inserted) < 0 || !inserted) return;
     const int accepted = atomicAdd(acceptedCount, 1);
     acceptedIndices[accepted] = state;
 }
@@ -4319,6 +5991,358 @@ __device__ bool genericCheckedEvaluateStateLabels(
     return true;
 }
 
+static const int GPU_SEMANTIC_SNAPSHOT_MAX_TRANSACTIONS = 8;
+static const int GPU_SEMANTIC_SNAPSHOT_MAX_KEYS = 32;
+static const int GPU_SEMANTIC_SNAPSHOT_MAX_OPERATIONS = 64;
+
+__device__ __forceinline__ GpuSemanticRef semanticSnapshotValueRef(
+        const long long* heap, int encoded) {
+    return encoded < 0
+            ? semanticModelRef(-encoded - 2, 0)
+            : semanticHeapRef(heap, encoded, 0);
+}
+
+__device__ bool semanticSnapshotEqual(const GpuSemanticRef& left,
+        const GpuSemanticRef& right) {
+    int comparison = 0;
+    return semanticCompare(left, right, 0, &comparison) && comparison == 0;
+}
+
+__device__ bool semanticSnapshotRecord(const long long* heap,
+        int operationOffset, int* kind, int* keyOffset, int* valueOffset) {
+    GpuTlaValueRef operation;
+    operation.heap = heap;
+    operation.offset = operationOffset;
+    GpuTlaValueRef op, key, value;
+    if (!gpuTlaRecordSelectByField(operation,
+                (long long) dSemanticOperationField, &op)
+            || !gpuTlaRecordSelectByField(operation,
+                (long long) dSemanticKeyField, &key)
+            || !gpuTlaRecordSelectByField(operation,
+                (long long) dSemanticValueField, &value)
+            || gpuTlaTag(gpuTlaHeader(op)) != GPU_TLA_TAG_STRING) {
+        return false;
+    }
+    const unsigned long long name = (unsigned long long) op.heap[op.offset + 1];
+    if (name == dSemanticReadString) *kind = 0;
+    else if (name == dSemanticWriteString) *kind = 1;
+    else return false;
+    *keyOffset = key.offset;
+    *valueOffset = value.offset;
+    return true;
+}
+
+__device__ int semanticSnapshotKeyIndex(const long long* heap,
+        const int* keys, int keyCount, int keyOffset) {
+    const GpuSemanticRef candidate = semanticHeapRef(heap, keyOffset, 0);
+    for (int key = 0; key < keyCount; key++) {
+        if (semanticSnapshotEqual(candidate,
+                semanticHeapRef(heap, keys[key], 0))) return key;
+    }
+    return -1;
+}
+
+__device__ bool semanticSnapshotStateEquals(const long long* heap,
+        const int* left, const int* right, int keyCount) {
+    for (int key = 0; key < keyCount; key++) {
+        if (!semanticSnapshotEqual(
+                semanticSnapshotValueRef(heap, left[key]),
+                semanticSnapshotValueRef(heap, right[key]))) return false;
+    }
+    return true;
+}
+
+__device__ bool semanticSnapshotNextPermutation(int* order, int count) {
+    int pivot = count - 2;
+    while (pivot >= 0 && order[pivot] >= order[pivot + 1]) pivot--;
+    if (pivot < 0) return false;
+    int successor = count - 1;
+    while (order[successor] <= order[pivot]) successor--;
+    const int tmp = order[pivot];
+    order[pivot] = order[successor];
+    order[successor] = tmp;
+    for (int left = pivot + 1, right = count - 1; left < right;
+            left++, right--) {
+        const int swap = order[left];
+        order[left] = order[right];
+        order[right] = swap;
+    }
+    return true;
+}
+
+// Returns 1 when SnapshotIsolation holds, 0 for an invariant violation,
+// -1 for a malformed specialization input, and -2 when a documented bound
+// is exceeded.  No function-set or execution value is materialized.
+__device__ int semanticSnapshotIsolation(const long long* heap,
+        const long long* roots, int varCount) {
+    if (dSemanticOpsVariable < 0 || dSemanticOpsVariable >= varCount
+            || dSemanticNoValModel < 0
+            || dSemanticNoValModel >= dSemanticModelCount) return -1;
+    const GpuSemanticRef ops = semanticHeapRef(heap,
+            (int) roots[dSemanticOpsVariable], 0);
+    if (semanticTag(ops) != GPU_TLA_TAG_FCN_RCD
+            && semanticTag(ops) != GPU_TLA_TAG_TUPLE) return -1;
+    const int rangeCount = semanticArity(ops);
+    if (rangeCount > GPU_SEMANTIC_SNAPSHOT_MAX_TRANSACTIONS) return -2;
+
+    int transactions[GPU_SEMANTIC_SNAPSHOT_MAX_TRANSACTIONS];
+    int transactionCount = 0;
+    for (int entry = 0; entry < rangeCount; entry++) {
+        GpuSemanticRef domain, transaction;
+        if (!semanticFunctionPair(ops, entry, 0, &domain, &transaction)
+                || semanticTag(transaction) != GPU_TLA_TAG_TUPLE) return -1;
+        bool duplicate = false;
+        for (int prior = 0; prior < transactionCount; prior++) {
+            if (semanticSnapshotEqual(transaction,
+                    semanticHeapRef(heap, transactions[prior], 0))) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) transactions[transactionCount++] = transaction.offset;
+    }
+
+    int keys[GPU_SEMANTIC_SNAPSHOT_MAX_KEYS];
+    int keyCount = 0;
+    for (int transaction = 0; transaction < transactionCount; transaction++) {
+        const GpuSemanticRef sequence = semanticHeapRef(heap,
+                transactions[transaction], 0);
+        const int operationCount = semanticArity(sequence);
+        if (operationCount > GPU_SEMANTIC_SNAPSHOT_MAX_OPERATIONS) return -2;
+        for (int operation = 0; operation < operationCount; operation++) {
+            GpuSemanticRef domain, record;
+            int kind = 0, key = -1, value = -1;
+            if (!semanticFunctionPair(sequence, operation, 0, &domain, &record)
+                    || !semanticSnapshotRecord(heap, record.offset,
+                            &kind, &key, &value)) return -1;
+            if (semanticSnapshotKeyIndex(heap, keys, keyCount, key) >= 0) continue;
+            if (keyCount >= GPU_SEMANTIC_SNAPSHOT_MAX_KEYS) return -2;
+            keys[keyCount++] = key;
+        }
+    }
+
+    // Range(ops) is never empty for the specialized KVsnap state shape, but
+    // preserving the mathematical empty-set case makes the kernel total.
+    if (transactionCount == 0) return 1;
+    int order[GPU_SEMANTIC_SNAPSHOT_MAX_TRANSACTIONS];
+    for (int transaction = 0; transaction < transactionCount; transaction++) {
+        order[transaction] = transaction;
+    }
+    const int noVal = -dSemanticNoValModel - 2;
+    do {
+        int current[GPU_SEMANTIC_SNAPSHOT_MAX_KEYS];
+        int parents[GPU_SEMANTIC_SNAPSHOT_MAX_TRANSACTIONS
+                * GPU_SEMANTIC_SNAPSHOT_MAX_KEYS];
+        for (int key = 0; key < keyCount; key++) current[key] = noVal;
+        for (int position = 0; position < transactionCount; position++) {
+            const int transaction = order[position];
+            int* parent = parents + transaction
+                    * GPU_SEMANTIC_SNAPSHOT_MAX_KEYS;
+            for (int key = 0; key < keyCount; key++) parent[key] = current[key];
+            const GpuSemanticRef sequence = semanticHeapRef(heap,
+                    transactions[transaction], 0);
+            const int operationCount = semanticArity(sequence);
+            for (int operation = 0; operation < operationCount; operation++) {
+                GpuSemanticRef domain, record;
+                int kind = 0, keyOffset = -1, valueOffset = -1;
+                if (!semanticFunctionPair(sequence, operation, 0,
+                            &domain, &record)
+                        || !semanticSnapshotRecord(heap, record.offset,
+                            &kind, &keyOffset, &valueOffset)) return -1;
+                if (kind == 1) {
+                    const int key = semanticSnapshotKeyIndex(heap, keys,
+                            keyCount, keyOffset);
+                    if (key < 0) return -1;
+                    current[key] = valueOffset;
+                }
+            }
+        }
+
+        bool executionValid = true;
+        for (int transaction = 0; transaction < transactionCount
+                && executionValid; transaction++) {
+            const int* parent = parents + transaction
+                    * GPU_SEMANTIC_SNAPSHOT_MAX_KEYS;
+            int parentFirst = transactionCount;
+            for (int position = 0; position < transactionCount; position++) {
+                const int candidateTransaction = order[position];
+                if (semanticSnapshotStateEquals(heap, parent,
+                        parents + candidateTransaction
+                                * GPU_SEMANTIC_SNAPSHOT_MAX_KEYS,
+                        keyCount)) {
+                    parentFirst = position;
+                    break;
+                }
+            }
+            const GpuSemanticRef sequence = semanticHeapRef(heap,
+                    transactions[transaction], 0);
+            const int operationCount = semanticArity(sequence);
+            bool transactionValid = false;
+            for (int candidatePosition = 0;
+                    candidatePosition < transactionCount
+                            && !transactionValid; candidatePosition++) {
+                const int candidateTransaction = order[candidatePosition];
+                const int* candidate = parents + candidateTransaction
+                        * GPU_SEMANTIC_SNAPSHOT_MAX_KEYS;
+                int candidateFirst = candidatePosition;
+                for (int earlier = 0; earlier < candidatePosition; earlier++) {
+                    if (semanticSnapshotStateEquals(heap, candidate,
+                            parents + order[earlier]
+                                    * GPU_SEMANTIC_SNAPSHOT_MAX_KEYS,
+                            keyCount)) {
+                        candidateFirst = earlier;
+                        break;
+                    }
+                }
+                if (candidateFirst > parentFirst) continue;
+                bool complete = true;
+                bool noConflict = true;
+                for (int operation = 0; operation < operationCount
+                        && (complete || noConflict); operation++) {
+                    GpuSemanticRef domain, record;
+                    int kind = 0, keyOffset = -1, valueOffset = -1;
+                    if (!semanticFunctionPair(sequence, operation, 0,
+                                &domain, &record)
+                            || !semanticSnapshotRecord(heap, record.offset,
+                                &kind, &keyOffset, &valueOffset)) return -1;
+                    const int key = semanticSnapshotKeyIndex(heap, keys,
+                            keyCount, keyOffset);
+                    if (key < 0) return -1;
+                    if (kind == 0 && complete) {
+                        bool readable = semanticSnapshotEqual(
+                                semanticSnapshotValueRef(heap, candidate[key]),
+                                semanticHeapRef(heap, valueOffset, 0));
+                        for (int earlier = 0; earlier < operation && !readable;
+                                earlier++) {
+                            GpuSemanticRef earlierDomain, earlierRecord;
+                            int earlierKind = 0, earlierKey = -1,
+                                    earlierValue = -1;
+                            if (!semanticFunctionPair(sequence, earlier, 0,
+                                        &earlierDomain, &earlierRecord)
+                                    || !semanticSnapshotRecord(heap,
+                                        earlierRecord.offset, &earlierKind,
+                                        &earlierKey, &earlierValue)) return -1;
+                            readable = earlierKind == 1
+                                    && semanticSnapshotEqual(
+                                        semanticHeapRef(heap, earlierKey, 0),
+                                        semanticHeapRef(heap, keyOffset, 0))
+                                    && semanticSnapshotEqual(
+                                        semanticHeapRef(heap, earlierValue, 0),
+                                        semanticHeapRef(heap, valueOffset, 0));
+                        }
+                        complete = readable;
+                    }
+                    if (kind == 1 && noConflict) {
+                        noConflict = semanticSnapshotEqual(
+                                semanticSnapshotValueRef(heap, candidate[key]),
+                                semanticSnapshotValueRef(heap, parent[key]));
+                    }
+                }
+                transactionValid = complete && noConflict;
+            }
+            executionValid = transactionValid;
+        }
+        if (executionValid) return 1;
+    } while (semanticSnapshotNextPermutation(order, transactionCount));
+    return 0;
+}
+
+__device__ int semanticSnapshotIsolationCached(const long long* heap,
+        const long long* roots, int varCount) {
+    if (dSemanticSnapshotCacheCapacity <= 0
+            || dSemanticSnapshotCacheKeys == NULL
+            || dSemanticSnapshotCacheDigests == NULL
+            || dSemanticSnapshotCacheValues == NULL) {
+        return semanticSnapshotIsolation(heap, roots, varCount);
+    }
+    const GpuSemanticRef ops = semanticHeapRef(heap,
+            (int) roots[dSemanticOpsVariable], 0);
+    unsigned long long fp = dSemanticFpPolynomial;
+    unsigned long long digest = 0xcbf29ce484222325ULL;
+    if (!semanticValueFingerprint(ops, fp, 0, &fp)
+            || !semanticValueFingerprint(ops, digest, 0, &digest, true)) return -1;
+    const unsigned long long key = fp;
+    const unsigned long long hash = gpuTlaMix64(key);
+    for (int probe = 0; probe < dSemanticSnapshotCacheCapacity; probe++) {
+        const int slot = (int) ((hash + (unsigned long long) probe)
+                & (unsigned long long) (dSemanticSnapshotCacheCapacity - 1));
+        // -3 reserves a cache entry. Contenders evaluate independently rather
+        // than waiting for a publishing lane; only complete entries are read.
+        const int old = atomicCAS(dSemanticSnapshotCacheValues + slot, 0, -3);
+        if (old == 0) {
+            atomicExch(dSemanticSnapshotCacheKeys + slot, key);
+            atomicExch(dSemanticSnapshotCacheDigests + slot, digest);
+            const int result = semanticSnapshotIsolation(heap, roots, varCount);
+            __threadfence();
+            atomicExch(dSemanticSnapshotCacheValues + slot,
+                    result >= 0 ? (result == 0 ? 2 : 1) : result);
+            return result;
+        }
+        if (old == -3) return semanticSnapshotIsolation(heap, roots, varCount);
+        if (atomicAdd(dSemanticSnapshotCacheKeys + slot, 0ULL) == key
+                && atomicAdd(dSemanticSnapshotCacheDigests + slot, 0ULL) == digest) {
+            if (old < 0) return old;
+            return old == 1 ? 1 : 0;
+        }
+    }
+    return semanticSnapshotIsolation(heap, roots, varCount);
+}
+
+__device__ bool genericCheckedEvaluateSemanticInvariants(
+        const long long* exprProgram, const long long* exprStarts,
+        const long long* exprLens, long long* heap,
+        const long long* nextRoots, int varCount, int sourceOrdinal,
+        int* heapTop, int heapWords, GpuCheckedEdgeControl* edgeControl,
+        int* statusOut) {
+    if (!dSemanticEnabled) return true;
+    long long localRoots[64];
+    for (int i = 0; i < 64; i++) localRoots[i] = -1LL;
+    for (int invariant = 0; invariant < dSemanticInvariantCount;
+            invariant++) {
+        long long valueOffset = -1LL;
+        long long boolOut = 0LL;
+        const int evalStatus = gpuTlaEvalExprRef(exprProgram, exprStarts,
+                exprLens, dSemanticInvariantExprFirst + invariant, heap,
+                nextRoots, nextRoots, varCount, localRoots, 64,
+                &valueOffset, &boolOut, heapTop, heapWords);
+        if (evalStatus != GPU_TLA_IR_STATUS_OK) {
+            gpuTlaPublishEvalStatus(statusOut, evalStatus);
+            return false;
+        }
+        if (boolOut == 0LL) {
+            if (edgeControl != NULL) {
+                atomicCAS(edgeControl->propertyViolationOrdinal, -1,
+                        dSemanticInvariantOrdinals[invariant]);
+                atomicCAS(edgeControl->failureSource, -1, sourceOrdinal);
+            }
+            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                    GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED);
+            return false;
+        }
+    }
+    if (dSemanticSnapshotOrdinal >= 0) {
+        const int valid = semanticSnapshotIsolationCached(heap, nextRoots,
+                varCount);
+        if (valid < 0) {
+            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                    valid == -2 ? GPU_TLA_SUCC_STATUS_VALUE_CAPACITY_EXCEEDED
+                            : GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
+            return false;
+        }
+        if (valid == 0) {
+            if (edgeControl != NULL) {
+                atomicCAS(edgeControl->propertyViolationOrdinal, -1,
+                        dSemanticSnapshotOrdinal);
+                atomicCAS(edgeControl->failureSource, -1, sourceOrdinal);
+            }
+            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                    GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED);
+            return false;
+        }
+    }
+    return true;
+}
+
 __device__ int genericCheckedStageExplicitEdge(
         const long long* relationTable, int relationWords,
         const long long* opTable, int opWords,
@@ -4339,9 +6363,21 @@ __device__ int genericCheckedStageExplicitEdge(
         *inserted = false;
         return -1;
     }
+    if (!genericCheckedEvaluateSemanticInvariants(exprProgram, exprStarts,
+            exprLens, heap, nextRoots, varCount, sourceOrdinal, heapTop,
+            heapWords, edgeControl, statusOut)) {
+        *inserted = false;
+        return -1;
+    }
 
-    const unsigned long long targetFp = gpuTlaStateFingerprint(
-            heap, nextRoots, varCount);
+    unsigned long long targetFp = 0ULL;
+    unsigned long long targetDigest = 0ULL;
+    if (!checkedStateFingerprint(heap, nextRoots, varCount, &targetFp, &targetDigest)) {
+        atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
+        *inserted = false;
+        return -1;
+    }
     unsigned long long actionLabels = 0ULL;
     if (!genericCheckedEvaluateLivenessActions(exprProgram, exprStarts,
             exprLens, heap, currentRoots, nextRoots, varCount, heapTop,
@@ -4358,10 +6394,21 @@ __device__ int genericCheckedStageExplicitEdge(
     int edge = -1;
     int sourceId = -1;
     if (edgeControl != NULL && edgeControl->captureEdges) {
-        const unsigned long long sourceFp = gpuTlaStateFingerprint(
-                heap, currentRoots, varCount);
-        sourceId = genericFindFingerprint(visited, hashCapacity,
-                (long) sourceFp);
+        if (edgeControl->cachedSourceIds != NULL) {
+            sourceId = edgeControl->cachedSourceIds[sourceOrdinal];
+        } else {
+            unsigned long long sourceFp = 0ULL;
+            unsigned long long sourceDigest = 0ULL;
+            if (!checkedStateFingerprint(heap, currentRoots, varCount,
+                    &sourceFp, &sourceDigest)) {
+                atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                        GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
+                *inserted = false;
+                return -1;
+            }
+            sourceId = checkedFindFingerprint(visited, hashCapacity,
+                    (long) sourceFp, sourceDigest);
+        }
         if (sourceId < 0) {
             atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
                     GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
@@ -4385,7 +6432,7 @@ __device__ int genericCheckedStageExplicitEdge(
         long long* record = edgeControl->records
                 + (size_t) edge * GPU_CHECKED_EDGE_RECORD_WORDS;
         record[0] = sourceOrdinal;
-        record[1] = sourceId + 1;
+        record[1] = sourceId;
         record[2] = 0LL;
         record[3] = (long long) targetFp;
         // Compact targets obtain state labels from their source row by stable ID.
@@ -4393,12 +6440,12 @@ __device__ int genericCheckedStageExplicitEdge(
         record[5] = (long long) actionLabels;
     }
 
-    const int targetId = genericFindOrInsertFingerprint(visited,
-            hashCapacity, (long) targetFp, overflow, inserted);
+    const int targetId = checkedFindOrInsertFingerprint(visited,
+            hashCapacity, (long) targetFp, targetDigest, overflow, inserted);
     if (targetId < 0) return -1;
     if (edge >= 0) {
         edgeControl->records[(size_t) edge * GPU_CHECKED_EDGE_RECORD_WORDS + 2]
-                = targetId + 1;
+                = targetId;
     }
     return targetId;
 }
@@ -4421,15 +6468,28 @@ __global__ void genericCheckedStageStutteringEdgesKernel(
     const int* roots = stateRoots + (size_t) stateIndex * varCount;
     long long currentRoots[128];
     for (int var = 0; var < varCount; var++) currentRoots[var] = roots[var];
-    const unsigned long long fp = gpuTlaStateFingerprint32(
-            heap, roots, varCount);
-    const int stateId = genericFindFingerprint(visited, hashCapacity,
-            (long) fp);
+    unsigned long long fp = 0ULL;
+    unsigned long long digest = 0ULL;
+    int stateId;
+    if (edgeControl->cachedSourceIds != NULL) {
+        fp = (unsigned long long) edgeControl->cachedSourceFingerprints[sourceOrdinal];
+        stateId = edgeControl->cachedSourceIds[sourceOrdinal];
+    } else {
+        if (!checkedStateFingerprint32(heap, roots, varCount, &fp, &digest)) {
+            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                    GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
+            return;
+        }
+        stateId = checkedFindFingerprint(visited, hashCapacity, (long) fp, digest);
+    }
     if (stateId < 0) {
         atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
                 GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
         return;
     }
+    if (dSemanticEnabled && !genericCheckedEvaluateActionProperties(exprProgram,
+            exprStarts, exprLens, heap, currentRoots, currentRoots, varCount,
+            heapTop, heapWords, edgeControl, sourceOrdinal, statusOut)) return;
     unsigned long long actionLabels = 0ULL;
     if (!genericCheckedEvaluateLivenessActions(exprProgram, exprStarts,
             exprLens, heap, currentRoots, currentRoots, varCount, heapTop,
@@ -4454,8 +6514,8 @@ __global__ void genericCheckedStageStutteringEdgesKernel(
     long long* record = edgeControl->records
             + (size_t) edge * GPU_CHECKED_EDGE_RECORD_WORDS;
     record[0] = sourceOrdinal;
-    record[1] = stateId + 1;
-    record[2] = stateId + 1;
+    record[1] = stateId;
+    record[2] = stateId;
     record[3] = (long long) fp;
     record[4] = edgeControl->compactEdges
             ? (long long) sourceStateLabels[sourceOrdinal] : 1LL;
@@ -4476,6 +6536,12 @@ __global__ void genericCheckedCollectSourceMetadataKernel(
         unsigned char* sourceSelfLoopPresence) {
     const int sourceOrdinal = blockIdx.x * blockDim.x + threadIdx.x;
     if (sourceOrdinal >= currentSize) return;
+    // Later kernels in this stream reuse one canonical identity per source.
+    if (sourceOrdinal == 0) {
+        edgeControl->cachedSourceFingerprints = sourceFingerprints;
+        edgeControl->cachedSourceIds = sourceIds;
+    }
+    sourceIds[sourceOrdinal] = -1;
     const int stateIndex = current[sourceOrdinal];
     const int* roots = stateRoots
             + (size_t) stateIndex * edgeControl->varCount;
@@ -4483,10 +6549,16 @@ __global__ void genericCheckedCollectSourceMetadataKernel(
     for (int var = 0; var < edgeControl->varCount; var++) {
         currentRoots[var] = roots[var];
     }
-    const unsigned long long fingerprint = gpuTlaStateFingerprint32(
-            heap, roots, edgeControl->varCount);
-    const int id = genericFindFingerprint(visited, hashCapacity,
-            (long) fingerprint);
+    unsigned long long fingerprint = 0ULL;
+    unsigned long long digest = 0ULL;
+    if (!checkedStateFingerprint32(heap, roots, edgeControl->varCount,
+            &fingerprint, &digest)) {
+        atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
+                GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
+        return;
+    }
+    const int id = checkedFindFingerprint(visited, hashCapacity,
+            (long) fingerprint, digest);
     if (id < 0) {
         atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
                 GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
@@ -4498,7 +6570,7 @@ __global__ void genericCheckedCollectSourceMetadataKernel(
             currentRoots, edgeControl->varCount, heapTop, heapWords,
             edgeControl, &labels, statusOut)) return;
     sourceFingerprints[sourceOrdinal] = (long long) fingerprint;
-    sourceIds[sourceOrdinal] = id + 1;
+    sourceIds[sourceOrdinal] = id;
     sourceStateLabels[sourceOrdinal] = labels;
     sourceSelfActionMask[sourceOrdinal] = 0ULL;
     sourceSelfLoopPresence[sourceOrdinal] = 0U;
@@ -5753,6 +7825,140 @@ __global__ void genericResidentGraphControlKernel(GenericResidentGraphControl* c
 }
 
 extern "C"
+JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticBackendPrepare(
+        JNIEnv* env, jclass, jboolean enabled, jint modelCount,
+        jint permutationCount, jintArray permutationMapArray,
+        jlongArray modelStringArray, jintArray modelTypeArray,
+        jlongArray stringIdArray, jintArray stringTokenArray,
+        jintArray stringOffsetArray, jcharArray stringCharArray,
+        jlong fpPolynomial, jint visitedPageShift,
+        jint invariantExprFirst, jintArray invariantOrdinalArray,
+        jint snapshotInvariantOrdinal, jint opsVariable,
+        jint noValModelIndex, jint snapshotCacheEntries,
+        jlong operationFieldId, jlong keyFieldId, jlong valueFieldId,
+        jlong readStringId, jlong writeStringId) {
+    gSemanticPendingEnabled = false;
+    gSemanticPendingPermutations.clear();
+    gSemanticPendingModelStrings.clear();
+    gSemanticPendingModelTypes.clear();
+    gSemanticPendingStringIds.clear();
+    gSemanticPendingStringTokens.clear();
+    gSemanticPendingStringOffsets.clear();
+    gSemanticPendingStringChars.clear();
+    gSemanticPendingInvariantOrdinals.clear();
+    gSemanticPendingSnapshotOrdinal = -1;
+    gSemanticPendingOpsVariable = -1;
+    gSemanticPendingNoValModel = -1;
+    gSemanticPendingSnapshotCacheCapacity = 0;
+    if (enabled != JNI_TRUE) return;
+
+    const int permutations = permutationMapArray == NULL ? -1
+            : env->GetArrayLength(permutationMapArray);
+    const int modelStrings = modelStringArray == NULL ? -1
+            : env->GetArrayLength(modelStringArray);
+    const int modelTypes = modelTypeArray == NULL ? -1
+            : env->GetArrayLength(modelTypeArray);
+    const int stringIds = stringIdArray == NULL ? -1
+            : env->GetArrayLength(stringIdArray);
+    const int stringTokens = stringTokenArray == NULL ? -1
+            : env->GetArrayLength(stringTokenArray);
+    const int stringOffsets = stringOffsetArray == NULL ? -1
+            : env->GetArrayLength(stringOffsetArray);
+    const int stringChars = stringCharArray == NULL ? -1
+            : env->GetArrayLength(stringCharArray);
+    const int invariantCount = invariantOrdinalArray == NULL ? -1
+            : env->GetArrayLength(invariantOrdinalArray);
+    bool valid = modelCount >= 0 && permutationCount > 0
+            && (long long) permutations == (long long) modelCount * permutationCount
+            && modelStrings == modelCount && modelTypes == modelCount
+            && stringIds > 0 && stringTokens == stringIds
+            && stringOffsets == stringIds + 1 && stringChars >= 0
+            && invariantCount >= 0 && fpPolynomial != 0
+            && visitedPageShift >= 12 && visitedPageShift <= 24
+            && snapshotCacheEntries >= 0
+            && (snapshotCacheEntries == 0
+                    || (snapshotCacheEntries & (snapshotCacheEntries - 1)) == 0)
+            && (snapshotInvariantOrdinal < 0
+                    || (opsVariable >= 0 && noValModelIndex >= 0
+                            && noValModelIndex < modelCount));
+    if (valid) {
+        gSemanticPendingPermutations.resize(permutations);
+        gSemanticPendingModelStrings.resize(modelStrings);
+        gSemanticPendingModelTypes.resize(modelTypes);
+        gSemanticPendingStringIds.resize(stringIds);
+        gSemanticPendingStringTokens.resize(stringTokens);
+        gSemanticPendingStringOffsets.resize(stringOffsets);
+        gSemanticPendingStringChars.resize(stringChars);
+        gSemanticPendingInvariantOrdinals.resize(invariantCount);
+        if (permutations > 0) env->GetIntArrayRegion(permutationMapArray, 0, permutations,
+                reinterpret_cast<jint*>(gSemanticPendingPermutations.data()));
+        if (modelStrings > 0) env->GetLongArrayRegion(modelStringArray, 0, modelStrings,
+                reinterpret_cast<jlong*>(gSemanticPendingModelStrings.data()));
+        if (modelTypes > 0) env->GetIntArrayRegion(modelTypeArray, 0, modelTypes,
+                reinterpret_cast<jint*>(gSemanticPendingModelTypes.data()));
+        env->GetLongArrayRegion(stringIdArray, 0, stringIds,
+                reinterpret_cast<jlong*>(gSemanticPendingStringIds.data()));
+        env->GetIntArrayRegion(stringTokenArray, 0, stringTokens,
+                reinterpret_cast<jint*>(gSemanticPendingStringTokens.data()));
+        env->GetIntArrayRegion(stringOffsetArray, 0, stringOffsets,
+                reinterpret_cast<jint*>(gSemanticPendingStringOffsets.data()));
+        if (stringChars > 0) {
+            env->GetCharArrayRegion(stringCharArray, 0, stringChars,
+                    reinterpret_cast<jchar*>(
+                            gSemanticPendingStringChars.data()));
+        }
+        if (invariantCount > 0) {
+            env->GetIntArrayRegion(invariantOrdinalArray, 0, invariantCount,
+                    reinterpret_cast<jint*>(
+                            gSemanticPendingInvariantOrdinals.data()));
+        }
+        valid = !env->ExceptionCheck()
+                && gSemanticPendingStringOffsets.front() == 0
+                && gSemanticPendingStringOffsets.back() == stringChars;
+        for (int i = 0; valid && i < stringIds; i++) {
+            valid = gSemanticPendingStringOffsets[i] >= 0
+                    && gSemanticPendingStringOffsets[i]
+                            <= gSemanticPendingStringOffsets[i + 1];
+        }
+        for (int i = 0; valid && i < permutations; i++) {
+            valid = gSemanticPendingPermutations[i] >= 0
+                    && gSemanticPendingPermutations[i] < modelCount;
+        }
+    }
+    if (!valid) {
+        gSemanticPendingPermutations.clear();
+        gSemanticPendingModelStrings.clear();
+        gSemanticPendingModelTypes.clear();
+        gSemanticPendingStringIds.clear();
+        gSemanticPendingStringTokens.clear();
+        gSemanticPendingStringOffsets.clear();
+        gSemanticPendingStringChars.clear();
+        gSemanticPendingInvariantOrdinals.clear();
+        if (!env->ExceptionCheck()) {
+            jclass cls = env->FindClass("java/lang/IllegalArgumentException");
+            if (cls != NULL) env->ThrowNew(cls,
+                    "invalid checked GPU semantic backend descriptor");
+        }
+        return;
+    }
+    gSemanticPendingModelCount = modelCount;
+    gSemanticPendingPermutationCount = permutationCount;
+    gSemanticPendingPageShift = visitedPageShift;
+    gSemanticPendingFpPolynomial = (unsigned long long) fpPolynomial;
+    gSemanticPendingInvariantExprFirst = invariantExprFirst;
+    gSemanticPendingSnapshotOrdinal = snapshotInvariantOrdinal;
+    gSemanticPendingOpsVariable = opsVariable;
+    gSemanticPendingNoValModel = noValModelIndex;
+    gSemanticPendingSnapshotCacheCapacity = snapshotCacheEntries;
+    gSemanticPendingOperationField = (unsigned long long) operationFieldId;
+    gSemanticPendingKeyField = (unsigned long long) keyFieldId;
+    gSemanticPendingValueField = (unsigned long long) valueFieldId;
+    gSemanticPendingReadString = (unsigned long long) readStringId;
+    gSemanticPendingWriteString = (unsigned long long) writeStringId;
+    gSemanticPendingEnabled = true;
+}
+
+extern "C"
 JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(JNIEnv* env, jclass,
         jint maxStates, jint varCount, jint heapWords, jint hashCapacity, jint stackBytes, jboolean gcEnabled,
         jint gcThresholdPercent, jint gcMaxSkippedLayers, jint batchStates, jint frontierMode,
@@ -5848,7 +8054,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
                             + 2U * sizeof(unsigned long long))
                     + shareTables + 2U * sizeof(unsigned long long);
             if (gGpuCaptureEdges || gGpuActionPropertyExprCount > 0
-                    || gGpuCheckDeadlock) {
+                    || gGpuCheckDeadlock
+                    || (gSemanticPendingEnabled
+                            && (!gSemanticPendingInvariantOrdinals.empty()
+                                    || gSemanticPendingSnapshotOrdinal >= 0))) {
                 modeBytes += (size_t) gGpuEdgeCapacity
                                 * GPU_CHECKED_EDGE_RECORD_WORDS
                                 * sizeof(long long)
@@ -5900,7 +8109,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
     allocationName = "next frontier";
     if ((allocationErr = cudaMalloc(&gGenericNext, (size_t) gGenericMaxStates * sizeof(int))) != cudaSuccess) goto allocation_failed;
     allocationName = "visited fingerprint table";
-    if ((allocationErr = cudaMalloc(&gGenericVisited, (size_t) gGenericHashCapacity * sizeof(unsigned long long))) != cudaSuccess) goto allocation_failed;
+    if ((allocationErr = cudaMalloc(&gGenericVisited,
+            gSemanticPendingEnabled ? sizeof(unsigned long long)
+                    : (size_t) gGenericHashCapacity
+                            * sizeof(unsigned long long))) != cudaSuccess) goto allocation_failed;
     allocationName = "frontier counters";
     if ((allocationErr = cudaMalloc(&gGenericCurrentSize, sizeof(int))) != cudaSuccess) goto allocation_failed;
     if ((allocationErr = cudaMalloc(&gGenericNextSize, sizeof(int))) != cudaSuccess) goto allocation_failed;
@@ -5910,6 +8122,12 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
     if ((allocationErr = cudaMalloc(&gGenericHeapTop, sizeof(int))) != cudaSuccess) goto allocation_failed;
     if (gGenericGcEnabled && (allocationErr = cudaMalloc(&gGenericCompactHeapTop, sizeof(int))) != cudaSuccess) goto allocation_failed;
     if ((allocationErr = cudaMalloc(&gGenericGenerated, sizeof(unsigned long long))) != cudaSuccess) goto allocation_failed;
+    if (gSemanticPendingEnabled) {
+        allocationName = "checked semantic metadata and paged visited";
+        if ((allocationErr = initializeSemanticRuntime()) != cudaSuccess) {
+            goto allocation_failed;
+        }
+    }
     if (gGenericGpuSegmented) {
         allocationName = "GPU-segmented streams";
         if ((allocationErr = cudaStreamCreateWithFlags(&gGpuComputeStream, cudaStreamNonBlocking)) != cudaSuccess) goto allocation_failed;
@@ -5922,7 +8140,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
                 (size_t) gGenericMaxStates * sizeof(int))) != cudaSuccess) goto allocation_failed;
         if ((allocationErr = cudaMalloc(&gGpuAcceptedCount, sizeof(int))) != cudaSuccess) goto allocation_failed;
         if (gGpuCaptureEdges || gGpuActionPropertyExprCount > 0
-                || gGpuCheckDeadlock) {
+                || gGpuCheckDeadlock
+                || (gSemanticPendingEnabled
+                        && (!gSemanticPendingInvariantOrdinals.empty()
+                                || gSemanticPendingSnapshotOrdinal >= 0))) {
             allocationName = "checked GPU edge staging";
             if (gGpuEdgeCapacity <= 0) {
                 allocationErr = cudaErrorInvalidValue;
@@ -5994,6 +8215,8 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
             }
             GpuCheckedEdgeControl edgeControl;
             edgeControl.records = gGpuEdgeRecords;
+            edgeControl.cachedSourceFingerprints = NULL;
+            edgeControl.cachedSourceIds = NULL;
             edgeControl.roots = gGpuEdgeRoots;
             edgeControl.count = gGpuEdgeCount;
             edgeControl.sourceSuccessorCounts = gGpuSourceSuccessorCounts;
@@ -6093,7 +8316,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
     }
     if ((allocationErr = cudaMemset(gGenericHeap, 0, (size_t) gGenericHeapWords * sizeof(long long))) != cudaSuccess) goto allocation_failed;
     if ((allocationErr = cudaMemset(gGenericStateRoots, 0, (size_t) gGenericMaxStates * gGenericVarCount * sizeof(int))) != cudaSuccess) goto allocation_failed;
-    if ((allocationErr = cudaMemset(gGenericVisited, 0, (size_t) gGenericHashCapacity * sizeof(unsigned long long))) != cudaSuccess) goto allocation_failed;
+    if ((allocationErr = cudaMemset(gGenericVisited, 0,
+            gSemanticPendingEnabled ? sizeof(unsigned long long)
+                    : (size_t) gGenericHashCapacity
+                            * sizeof(unsigned long long))) != cudaSuccess) goto allocation_failed;
     if ((allocationErr = cudaMemset(gGenericCurrentSize, 0, sizeof(int))) != cudaSuccess) goto allocation_failed;
     if ((allocationErr = cudaMemset(gGenericNextSize, 0, sizeof(int))) != cudaSuccess) goto allocation_failed;
     if ((allocationErr = cudaMemset(gGenericStateCount, 0, sizeof(int))) != cudaSuccess) goto allocation_failed;
@@ -6795,6 +9021,23 @@ struct GpuCheckedEdgeSamePair {
     }
 };
 
+struct GpuSemanticEdgeLess {
+    __host__ __device__ bool operator()(const GpuCheckedEdgeRecord& left,
+            const GpuCheckedEdgeRecord& right) const {
+        if (left.words[0] != right.words[0]) return left.words[0] < right.words[0];
+        if (left.words[2] != right.words[2]) return left.words[2] < right.words[2];
+        return (unsigned long long) left.words[5] < (unsigned long long) right.words[5];
+    }
+};
+
+struct GpuSemanticEdgeSame {
+    __host__ __device__ bool operator()(const GpuCheckedEdgeRecord& left,
+            const GpuCheckedEdgeRecord& right) const {
+        return left.words[0] == right.words[0] && left.words[2] == right.words[2]
+                && left.words[5] == right.words[5];
+    }
+};
+
 __global__ void gpuMergeDuplicateEdgeLabelsKernel(
         GpuCheckedEdgeRecord* records, int edgeCount) {
     const int edge = blockIdx.x * blockDim.x + threadIdx.x;
@@ -6924,6 +9167,18 @@ static int gpuSegmentDeduplicateEdges(long long* records, int edgeCount) {
             thrust::device_pointer_cast(raw);
     thrust::device_ptr<GpuCheckedEdgeRecord> end = begin + edgeCount;
     thrust::device_ptr<GpuCheckedEdgeRecord> uniqueEnd = end;
+    if (gSemanticPendingEnabled) {
+        // Orbit-equivalent targets may have different action/fairness labels.
+        // Preserve parallel label alternatives and real self-actions; only
+        // the separately evaluated synthetic stuttering loop remains implicit.
+        if (edgeCount > 1) {
+            thrust::sort(thrust::cuda::par.on(gGpuComputeStream), begin, end,
+                    GpuSemanticEdgeLess());
+            uniqueEnd = thrust::unique(thrust::cuda::par.on(gGpuComputeStream),
+                    begin, end, GpuSemanticEdgeSame());
+        }
+        return (int) (uniqueEnd - begin);
+    }
     if (edgeCount > 1) {
         thrust::sort(thrust::cuda::par.on(gGpuComputeStream), begin, end,
                 GpuCheckedEdgeLess());
@@ -7825,6 +10080,10 @@ static bool gpuSegmentProcessInput(JNIEnv* env, int inputSlot,
             snprintf(message, sizeof(message),
                     "checked GPU action property %d is violated at source ordinal %d",
                     propertyViolation, sourceBase + failureSource);
+        } else if (status == GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED) {
+            snprintf(message, sizeof(message),
+                    "checked GPU invariant %d is violated by a successor of source ordinal %d",
+                    propertyViolation, sourceBase + failureSource);
         } else if (status == GPU_TLA_SUCC_STATUS_DEADLOCK) {
             snprintf(message, sizeof(message),
                     "checked GPU deadlock detected at source ordinal %d",
@@ -7841,7 +10100,7 @@ static bool gpuSegmentProcessInput(JNIEnv* env, int inputSlot,
     }
     gGpuSegmentedDistinctCount += (unsigned long long) acceptedCount;
 
-    if (gGpuCompactEdges && edgeCount > 0) {
+    if (gGpuCompactEdges && edgeCount > 0 && !gSemanticPendingEnabled) {
         const int selfThreads = 128;
         gpuCsrCollectSelfLoopsKernel<<<
                 (edgeCount + selfThreads - 1) / selfThreads, selfThreads, 0,
@@ -8952,6 +11211,124 @@ JNIEXPORT jlongArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_evalIR(JNIEnv* 
 
     jlong out[4] = { (jlong) hOut[0], (jlong) hOut[1], (jlong) hOut[2], (jlong) hOut[3] };
     env->SetLongArrayRegion(result, 0, 4, out);
+    return result;
+}
+
+extern "C"
+JNIEXPORT jlongArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticValidationFingerprints(
+        JNIEnv* env, jclass, jlongArray heapArray, jlongArray rootsArray, jint vars) {
+    if (heapArray == NULL || rootsArray == NULL || vars <= 0 || vars > 128
+            || !gSemanticPendingEnabled || gSemanticNextStableId == NULL) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),
+                "GPU semantic fingerprint validation requires an active backend");
+        return NULL;
+    }
+    const int heapLen = env->GetArrayLength(heapArray);
+    const int rootsLen = env->GetArrayLength(rootsArray);
+    if (heapLen <= 0 || rootsLen % vars != 0) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),
+                "invalid semantic validation heap/roots");
+        return NULL;
+    }
+    const int count = rootsLen / vars;
+    jlongArray result = env->NewLongArray(count);
+    if (result == NULL || count == 0) return result;
+    std::vector<jlong> heap(heapLen), roots(rootsLen), fingerprints(count);
+    env->GetLongArrayRegion(heapArray, 0, heapLen, heap.data());
+    env->GetLongArrayRegion(rootsArray, 0, rootsLen, roots.data());
+    if (env->ExceptionCheck()) return NULL;
+    for (int root = 0; root < rootsLen; root++) {
+        if (roots[root] < 0 || roots[root] >= heapLen) {
+            env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),
+                    "semantic validation root is out of bounds");
+            return NULL;
+        }
+    }
+    long long *deviceHeap = NULL, *deviceRoots = NULL;
+    unsigned long long* deviceOutput = NULL;
+    int* deviceStatus = NULL;
+    int status = 0;
+    cudaError_t error = cudaMalloc(&deviceHeap, (size_t) heapLen * sizeof(long long));
+    if (error == cudaSuccess) error = cudaMalloc(&deviceRoots, (size_t) rootsLen * sizeof(long long));
+    if (error == cudaSuccess) error = cudaMalloc(&deviceOutput, (size_t) count * sizeof(unsigned long long));
+    if (error == cudaSuccess) error = cudaMalloc(&deviceStatus, sizeof(int));
+    if (error == cudaSuccess) error = cudaMemcpy(deviceHeap, heap.data(), (size_t) heapLen * sizeof(long long), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemcpy(deviceRoots, roots.data(), (size_t) rootsLen * sizeof(long long), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemset(deviceStatus, 0, sizeof(int));
+    if (error == cudaSuccess) {
+        gpuSemanticValidationFingerprintsKernel<<<(count + 127) / 128, 128>>>(
+                deviceHeap, deviceRoots, count, vars, deviceOutput, deviceStatus);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) error = cudaMemcpy(&status, deviceStatus, sizeof(int), cudaMemcpyDeviceToHost);
+    if (error == cudaSuccess && status == 0) error = cudaMemcpy(fingerprints.data(), deviceOutput,
+            (size_t) count * sizeof(jlong), cudaMemcpyDeviceToHost);
+    if (deviceHeap != NULL) cudaFree(deviceHeap);
+    if (deviceRoots != NULL) cudaFree(deviceRoots);
+    if (deviceOutput != NULL) cudaFree(deviceOutput);
+    if (deviceStatus != NULL) cudaFree(deviceStatus);
+    if (error != cudaSuccess || status != 0) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),
+                error != cudaSuccess ? cudaGetErrorString(error)
+                        : "GPU canonical validation fingerprint failed");
+        return NULL;
+    }
+    env->SetLongArrayRegion(result, 0, count, fingerprints.data());
+    return result;
+}
+
+extern "C"
+JNIEXPORT jintArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticValidationVisitedIds(
+        JNIEnv* env, jclass, jlongArray fingerprintArray, jlongArray digestArray) {
+    if (!gSemanticPendingEnabled || gSemanticNextStableId == NULL) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),
+                "visited validation requires an initialized GPU semantic backend");
+        return NULL;
+    }
+    const int count = fingerprintArray == NULL ? -1 : env->GetArrayLength(fingerprintArray);
+    if (count < 0 || digestArray == NULL || env->GetArrayLength(digestArray) != count) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"),
+                "invalid visited validation digest arrays");
+        return NULL;
+    }
+    jintArray result = env->NewIntArray(count);
+    if (result == NULL || count == 0) return result;
+    std::vector<jlong> fingerprints(count), digests(count);
+    std::vector<jint> ids(count);
+    env->GetLongArrayRegion(fingerprintArray, 0, count, fingerprints.data());
+    env->GetLongArrayRegion(digestArray, 0, count, digests.data());
+    if (env->ExceptionCheck()) return NULL;
+    unsigned long long *deviceFingerprints = NULL, *deviceDigests = NULL;
+    int *deviceIds = NULL, *deviceOverflow = NULL;
+    int overflow = 0;
+    cudaError_t error = cudaMalloc(&deviceFingerprints, (size_t) count * sizeof(jlong));
+    if (error == cudaSuccess) error = cudaMalloc(&deviceDigests, (size_t) count * sizeof(jlong));
+    if (error == cudaSuccess) error = cudaMalloc(&deviceIds, (size_t) count * sizeof(jint));
+    if (error == cudaSuccess) error = cudaMalloc(&deviceOverflow, sizeof(int));
+    if (error == cudaSuccess) error = cudaMemcpy(deviceFingerprints, fingerprints.data(),
+            (size_t) count * sizeof(jlong), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemcpy(deviceDigests, digests.data(),
+            (size_t) count * sizeof(jlong), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemset(deviceOverflow, 0, sizeof(int));
+    if (error == cudaSuccess) {
+        gpuSemanticValidationVisitedKernel<<<(count + 127) / 128, 128>>>(
+                deviceFingerprints, deviceDigests, count, deviceIds, deviceOverflow);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) error = cudaMemcpy(&overflow, deviceOverflow,
+            sizeof(int), cudaMemcpyDeviceToHost);
+    if (error == cudaSuccess && overflow == 0) error = cudaMemcpy(ids.data(), deviceIds,
+            (size_t) count * sizeof(jint), cudaMemcpyDeviceToHost);
+    if (deviceFingerprints) cudaFree(deviceFingerprints);
+    if (deviceDigests) cudaFree(deviceDigests);
+    if (deviceIds) cudaFree(deviceIds);
+    if (deviceOverflow) cudaFree(deviceOverflow);
+    if (error != cudaSuccess || overflow != 0) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),
+                error != cudaSuccess ? cudaGetErrorString(error) : "visited validation capacity exceeded");
+        return NULL;
+    }
+    env->SetIntArrayRegion(result, 0, count, ids.data());
     return result;
 }
 

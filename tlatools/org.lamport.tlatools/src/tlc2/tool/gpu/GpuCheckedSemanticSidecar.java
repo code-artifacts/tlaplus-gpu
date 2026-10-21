@@ -3,6 +3,7 @@ package tlc2.tool.gpu;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.IdentityHashMap;
+import java.util.ArrayList;
 
 import tlc2.tool.Action;
 import tlc2.tool.ITool;
@@ -39,22 +40,28 @@ final class GpuCheckedSemanticSidecar {
     private final boolean compactLiveness;
     private final int[] livenessCheckerActionOffsets;
     private final GpuCheckedTlaSuccessorIR ir;
+    private final boolean gpuSemantic;
+    private final boolean unified;
 
     GpuCheckedSemanticSidecar(final ITool tool, final GpuCheckedExecutionPlan plan,
             final CanonicalFingerprintSet fpSet, final ILiveCheck liveCheck,
-            final GpuCheckedTlaSuccessorIR ir) {
+            final GpuCheckedTlaSuccessorIR ir,
+            final GpuCheckedSemanticDescriptor descriptor) {
         this.tool = tool;
         this.ir = ir;
+        this.gpuSemantic = descriptor != null && descriptor.enabled();
+        this.unified = descriptor != null && descriptor.unified();
         this.liveTool = tool.noDebug();
         this.actionProperties = plan != null
                 && plan.requirements().contains(Requirement.ACTION_PROPERTIES);
-        this.symmetry = plan != null
+        this.symmetry = !gpuSemantic && plan != null
                 && plan.requirements().contains(Requirement.SYMMETRY);
         this.deadlock = plan != null
                 && plan.requirements().contains(Requirement.DEADLOCK_CHECKING);
         this.liveness = plan != null
                 && plan.requirements().contains(Requirement.LIVENESS);
-        this.gpuLivenessActionLabels = liveness && ir != null
+        this.gpuLivenessActionLabels = (!unified || descriptor.gpuLivenessLabels())
+                && liveness && ir != null
                 && ir.hasGpuLivenessActionLabels() && liveCheck != null
                 && liveCheck.supportsGpuActionLabels();
         this.compactLiveness = gpuLivenessActionLabels && !symmetry
@@ -96,6 +103,10 @@ final class GpuCheckedSemanticSidecar {
         return hostActionPropertyOrdinals.length > 0 || liveness;
     }
 
+    boolean needsStutteringEdges() {
+        return liveness;
+    }
+
     boolean needsDecodedEdgeChecks() {
         return hostActionPropertyOrdinals.length > 0
                 || (liveness && !compactLiveness);
@@ -123,8 +134,12 @@ final class GpuCheckedSemanticSidecar {
     }
 
     EdgeBatch beginEdgeBatch(final TLCState[] sources) {
+        return beginEdgeBatch(sources, 0);
+    }
+
+    EdgeBatch beginEdgeBatch(final TLCState[] sources, final int depth) {
         if (!needsDecodedEdgeChecks()) return null;
-        return new EdgeBatch(sources, liveness, gpuLivenessActionLabels);
+        return new EdgeBatch(sources, liveness, gpuLivenessActionLabels, unified, depth);
     }
 
     void addInitialSources(final TLCState[] sources) {
@@ -175,7 +190,7 @@ final class GpuCheckedSemanticSidecar {
             throw new IllegalArgumentException("invalid checked GPU source ordinal");
         }
         final TLCState source = batch.sources[sourceOrdinal];
-        if (!syntheticStuttering) {
+        if (!syntheticStuttering || unified) {
             if (!tool.isGoodState(target)) {
                 throw new GpuTlaCheckedFrontier.SemanticCheckException(
                         "checked GPU generated an incomplete next state",
@@ -188,7 +203,7 @@ final class GpuCheckedSemanticSidecar {
                 }
             }
         }
-        if (liveness && (syntheticStuttering
+        if (liveness && !unified && (syntheticStuttering
                 || (tool.isInModel(target) && tool.isInActions(source, target)))) {
             final boolean present = batch.liveSuccessors[sourceOrdinal].put(
                     target.fingerPrint(), target, tool);
@@ -202,6 +217,29 @@ final class GpuCheckedSemanticSidecar {
         }
     }
 
+    void checkCanonicalEdge(final EdgeBatch batch, final int sourceOrdinal,
+            final long sourceId, final long targetId, final long targetFingerprint,
+            final TLCState target, final boolean stuttering, final long labels) {
+        checkEdge(batch, sourceOrdinal, target, stuttering, labels);
+        if (!liveness) return;
+        final int id = Math.toIntExact(sourceId);
+        final int targetKey = Math.toIntExact(targetId);
+        if (id <= 0 || targetKey <= 0 || (batch.sourceIds[sourceOrdinal] != 0
+                && batch.sourceIds[sourceOrdinal] != id)) {
+            throw new IllegalStateException("canonical edge source ID changed within a batch");
+        }
+        batch.sourceIds[sourceOrdinal] = id;
+        if (stuttering) {
+            if (targetKey != id) throw new IllegalStateException("stuttering changed canonical identity");
+            batch.hasStuttering[sourceOrdinal] = true;
+            batch.sourceFingerprints[sourceOrdinal] = targetFingerprint;
+        }
+        batch.sourceOrdinals.add(sourceOrdinal);
+        batch.targets.add(target);
+        batch.targetIds.add(targetKey);
+        batch.stuttering.add(stuttering);
+    }
+
     void finishEdgeBatch(final EdgeBatch batch) {
         if (batch == null || !liveness) return;
         try {
@@ -210,6 +248,15 @@ final class GpuCheckedSemanticSidecar {
                     throw new IllegalStateException(
                             "checked GPU edge stream omitted a stuttering source edge");
                 }
+            }
+            if (unified) {
+                liveCheck.addNextUnifiedGpuEdges(liveTool, batch.sources, batch.sourceIds,
+                        batch.sourceFingerprints,
+                        batch.sourceOrdinals.stream().mapToInt(Integer::intValue).toArray(),
+                        batch.targets.toArray(new TLCState[0]),
+                        batch.targetIds.stream().mapToInt(Integer::intValue).toArray(),
+                        batch.stutteringArray(), batch.depth);
+                return;
             }
             if (gpuLivenessActionLabels) {
                 liveCheck.addNextStatesWithGpuActionLabels(liveTool,
@@ -231,18 +278,28 @@ final class GpuCheckedSemanticSidecar {
         private final SetOfStates[] liveSuccessors;
         private final IdentityHashMap<TLCState, Long>[] actionLabels;
         private final boolean[] hasStuttering;
+        private final int[] sourceIds;
+        private final long[] sourceFingerprints;
+        private final ArrayList<Integer> sourceOrdinals = new ArrayList<Integer>();
+        private final ArrayList<TLCState> targets = new ArrayList<TLCState>();
+        private final ArrayList<Integer> targetIds = new ArrayList<Integer>();
+        private final ArrayList<Boolean> stuttering = new ArrayList<Boolean>();
+        private final int depth;
 
         @SuppressWarnings("unchecked")
         private EdgeBatch(final TLCState[] sources, final boolean liveness,
-                final boolean gpuActionLabels) {
+                final boolean gpuActionLabels, final boolean unified, final int depth) {
             this.sources = sources;
-            this.liveSuccessors = liveness
+            this.depth = depth;
+            this.sourceIds = unified && liveness ? new int[sources.length] : null;
+            this.sourceFingerprints = unified && liveness ? new long[sources.length] : null;
+            this.liveSuccessors = liveness && !unified
                     ? new SetOfStates[sources.length] : null;
-            this.actionLabels = liveness && gpuActionLabels
+            this.actionLabels = liveness && !unified && gpuActionLabels
                     ? new IdentityHashMap[sources.length] : null;
             this.hasStuttering = liveness
                     ? new boolean[sources.length] : null;
-            if (liveness) {
+            if (liveness && !unified) {
                 for (int i = 0; i < sources.length; i++) {
                     liveSuccessors[i] = new SetOfStates();
                     if (gpuActionLabels) {
@@ -250,6 +307,12 @@ final class GpuCheckedSemanticSidecar {
                     }
                 }
             }
+        }
+
+        private boolean[] stutteringArray() {
+            final boolean[] values = new boolean[stuttering.size()];
+            for (int i = 0; i < values.length; i++) values[i] = stuttering.get(i);
+            return values;
         }
 
         private long[][] alignedActionLabels() {

@@ -540,7 +540,7 @@ public final class Worker extends IdThread implements IWorker, INextStateFunctor
 			// be in the trace in case either invariant or implied action
 			// checks want to print the trace.
 			this.writeState(curState, fp, succState);
-			GpuStateSetRecorder.recordCpu(succState);
+			GpuStateSetRecorder.recordCpu(succState, fp);
 			if (coverage) {	action.cm.incSecondary(); }
 		}
 		// For liveness checking:

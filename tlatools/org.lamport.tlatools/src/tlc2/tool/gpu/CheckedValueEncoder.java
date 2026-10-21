@@ -104,6 +104,23 @@ public final class CheckedValueEncoder {
         return setDecodedLevel(state, level);
     }
 
+    static TLCState decodeSemanticProjection(final EncodedSemanticState template,
+            final long[] heap, final int[] roots, final int rootsOffset,
+            final UniqueString[] dependencies) {
+        final SemanticDecoder decoder = new SemanticDecoder(heap);
+        final TLCState projection = TLCState.Empty.createEmpty();
+        for (UniqueString dependency : dependencies) {
+            int variable = 0;
+            while (variable < template.variableNames.length
+                    && !template.variableNames[variable].equals(dependency.toString())) variable++;
+            if (variable == template.variableNames.length) {
+                throw new IllegalArgumentException("unknown invariant dependency " + dependency);
+            }
+            projection.bind(dependency, decoder.decode(roots[rootsOffset + variable]));
+        }
+        return projection;
+    }
+
     private static synchronized TLCState setDecodedLevel(final TLCState state,
             final int level) {
         if (level < TLCState.INIT_LEVEL) {
@@ -498,6 +515,72 @@ public final class CheckedValueEncoder {
      */
     static long registerSemanticString(final String value) {
         return registerString(value);
+    }
+
+    static SemanticStringTable semanticStringTable() {
+        final List<Long> ids = new ArrayList<Long>(SEMANTIC_STRINGS.keySet());
+        Collections.sort(ids, (left, right) -> Long.compareUnsigned(
+                left.longValue(), right.longValue()));
+        final long[] tableIds = new long[ids.size()];
+        final int[] tokens = new int[ids.size()];
+        final int[] offsets = new int[ids.size() + 1];
+        int chars = 0;
+        for (int i = 0; i < ids.size(); i++) {
+            tableIds[i] = ids.get(i).longValue();
+            tokens[i] = UniqueString.uniqueStringOf(
+                    SEMANTIC_STRINGS.get(ids.get(i))).getTok();
+            offsets[i] = chars;
+            chars += SEMANTIC_STRINGS.get(ids.get(i)).length();
+        }
+        offsets[ids.size()] = chars;
+        final char[] values = new char[chars];
+        int cursor = 0;
+        for (Long id : ids) {
+            final String value = SEMANTIC_STRINGS.get(id);
+            value.getChars(0, value.length(), values, cursor);
+            cursor += value.length();
+        }
+        return new SemanticStringTable(tableIds, tokens, offsets, values);
+    }
+
+    static String exactSemanticHeapFailure(final long[] heap) {
+        if (heap == null) return "semantic heap is null";
+        int offset = 0;
+        while (offset < heap.length) {
+            final long h = heap[offset];
+            final int tag = tagOf(h);
+            final int arity = arityOf(h);
+            if (tag == TAG_OPAQUE) {
+                return "opaque value at semantic heap offset " + offset;
+            }
+            final int payload;
+            try {
+                payload = checkedPayloadWords(tag, arity, auxOf(h));
+            } catch (IllegalArgumentException malformed) {
+                return malformed.getMessage() + " at semantic heap offset "
+                        + offset;
+            }
+            if ((long) offset + 1L + payload > heap.length) {
+                return "truncated value at semantic heap offset " + offset;
+            }
+            offset += 1 + payload;
+        }
+        return offset == heap.length ? null : "misaligned semantic heap";
+    }
+
+    static final class SemanticStringTable {
+        final long[] ids;
+        final int[] tokens;
+        final int[] offsets;
+        final char[] chars;
+
+        SemanticStringTable(final long[] ids, final int[] tokens,
+                final int[] offsets, final char[] chars) {
+            this.ids = ids;
+            this.tokens = tokens;
+            this.offsets = offsets;
+            this.chars = chars;
+        }
     }
 
     private static long registerString(final String value) {

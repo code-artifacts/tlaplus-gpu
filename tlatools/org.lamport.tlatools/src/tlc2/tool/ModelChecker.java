@@ -213,7 +213,10 @@ public class ModelChecker extends AbstractChecker
 
             long statesGenerated = getStatesGenerated();
             final String plural = (statesGenerated == 1) ? "" : "s";
-            if (statesGenerated == this.theFPSet.size())
+            if (TLCGlobals.useGPU && GpuCheckedExecutionPlan.isUnifiedRequested()) {
+                System.out.println("Initial states generated: " + statesGenerated
+                        + "; canonical distinct count pending GPU visited initialization");
+            } else if (statesGenerated == this.theFPSet.size())
             {
                 MP.printMessage(EC.TLC_INIT_GENERATED1, new String[] { String.valueOf(statesGenerated), plural });
             } else
@@ -268,7 +271,7 @@ public class ModelChecker extends AbstractChecker
             		MP.printMessage(EC.TLC_PROGRESS_STATS, new String[] {
                             String.valueOf(this.trace.getLevelForReporting()),
                             MP.format(getStatesGenerated()),
-                            MP.format(theFPSet.size()),
+                            MP.format(getDistinctStatesGenerated()),
                             MP.format(this.theStateQueue.size()) });
                 	
                     report("checking liveness");
@@ -1192,7 +1195,8 @@ public class ModelChecker extends AbstractChecker
         final long[] stats = GpuCheckedAutoFrontier.stats();
         final long[] transfer = GpuCheckedAutoFrontier.transferStats();
         final StringBuilder progress = new StringBuilder(384);
-        progress.append("GPU progress: backend=CHECKED_AUTO")
+        progress.append("GPU progress: backend=")
+                .append(GpuCheckedAutoFrontier.backendName())
                 .append(", mode=checked-auto-gpu-segmented")
                 .append(", depth=").append(stats.length > 3 ? stats[3] : -1L)
                 .append(", frontier=").append(stats.length > 2 ? stats[2] : -1L)
@@ -1396,12 +1400,14 @@ public class ModelChecker extends AbstractChecker
 				boolean seen = false;
 				if (inModel) {
 					long fp = curState.fingerPrint();
-					seen = theFPSet.put(fp);
+                    // Unified submits all initial representatives to its one canonical visited table.
+					seen = TLCGlobals.useGPU && GpuCheckedExecutionPlan.isUnifiedRequested()
+                                ? false : theFPSet.put(fp);
 					if (!seen) {
 						allStateWriter.writeState(curState);
 						((Worker) workers[0]).writeState(curState, fp);
 						theStateQueue.enqueue(curState);
-							GpuStateSetRecorder.recordCpuInitial(curState);
+							GpuStateSetRecorder.recordCpuInitial(curState, fp);
 
 						// build behavior graph for liveness checking
 						if (checkLiveness

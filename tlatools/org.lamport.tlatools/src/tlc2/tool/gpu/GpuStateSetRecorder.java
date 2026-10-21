@@ -35,6 +35,22 @@ public final class GpuStateSetRecorder {
 
     public static void recordCpu(final TLCState state) {
         if (state == null || !enabled() || TLCGlobals.useGPU) return;
+        recordCpu(state, state == null ? 0L : state.fingerPrint());
+    }
+
+    /**
+     * Records the fingerprint already computed by TLC for this state.  The
+     * caller should pass the value used for FPSet/trace bookkeeping so a
+     * validation dump cannot accidentally use a different tool or symmetry
+     * context.
+     */
+    public static void recordCpu(final TLCState state, final long fingerprint) {
+        if (state == null || !enabled() || TLCGlobals.useGPU) return;
+        if (fingerprintsEnabled()) {
+            recordFingerprints(state.getLevel() - TLCState.INIT_LEVEL,
+                    new long[] { fingerprint });
+            return;
+        }
         final ValueEncoder.EncodedSemanticState encoded = ValueEncoder.encodeSemanticState(state);
         recordEncoded(state.getLevel() - TLCState.INIT_LEVEL, encoded.variableNames, encoded.heap,
                 toLongRoots(encoded.roots));
@@ -42,6 +58,16 @@ public final class GpuStateSetRecorder {
 
     public static void recordCpuInitial(final TLCState state) {
         if (state == null || !enabled() || TLCGlobals.useGPU) return;
+        recordCpuInitial(state, state == null ? 0L : state.fingerPrint());
+    }
+
+    /** Records an initial state's already computed TLC fingerprint. */
+    public static void recordCpuInitial(final TLCState state, final long fingerprint) {
+        if (state == null || !enabled() || TLCGlobals.useGPU) return;
+        if (fingerprintsEnabled()) {
+            recordFingerprints(0, new long[] { fingerprint });
+            return;
+        }
         final ValueEncoder.EncodedSemanticState encoded = ValueEncoder.encodeSemanticState(state);
         recordEncoded(0, encoded.variableNames, encoded.heap, toLongRoots(encoded.roots));
     }
@@ -49,6 +75,10 @@ public final class GpuStateSetRecorder {
     public static void recordGpu(final int depth, final String[] names, final long[] heap,
             final long[] roots) {
         if (!enabled()) return;
+        if (fingerprintsEnabled()) {
+            throw new IllegalStateException(
+                    "canonical fingerprint validation requires checked-auto GPU metadata");
+        }
         if (roots == null || roots.length == 0) return;
         final int vars = names == null ? 0 : names.length;
         if (vars <= 0 || roots.length % vars != 0) {
@@ -58,6 +88,40 @@ public final class GpuStateSetRecorder {
             final long[] stateRoots = new long[vars];
             System.arraycopy(roots, offset, stateRoots, 0, vars);
             recordEncoded(depth, names, heap, stateRoots);
+        }
+    }
+
+    public static boolean fingerprintsEnabled() {
+        return "fingerprints".equals(System.getProperty(
+                "tlc.validation.dump.format", "states"));
+    }
+
+    public static void recordFingerprints(final int depth, final long[] fingerprints) {
+        if (!enabled() || !fingerprintsEnabled()) return;
+        if (depth < 0) throw new IllegalArgumentException("negative validation layer");
+        synchronized (LOCK) {
+            if (closed) throw new IllegalStateException("validation recorder is already closed");
+            try {
+                ensureManifest(null);
+                final Integer key = Integer.valueOf(depth);
+                BufferedWriter writer = WRITERS.get(key);
+                if (writer == null) {
+                    writer = Files.newBufferedWriter(layerPath(depth), StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    WRITERS.put(key, writer);
+                }
+                for (long fingerprint : fingerprints) {
+                    final String hex = Long.toHexString(fingerprint);
+                    for (int zero = hex.length(); zero < 16; zero++) writer.write('0');
+                    writer.write(hex);
+                    writer.newLine();
+                }
+                final Long old = COUNTS.get(key);
+                COUNTS.put(key, Long.valueOf((old == null ? 0L : old.longValue())
+                        + fingerprints.length));
+            } catch (IOException e) {
+                throw new IllegalStateException("unable to write validation layer " + depth, e);
+            }
         }
     }
 
@@ -95,10 +159,16 @@ public final class GpuStateSetRecorder {
         final Path manifest = dir.resolve("manifest.txt");
         try (BufferedWriter writer = Files.newBufferedWriter(manifest, StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            writer.write("format=gpu-tla-layer-v1");
+            writer.write(fingerprintsEnabled()
+                    ? "format=tlc-canonical-fingerprint-layer-v1"
+                    : "format=gpu-tla-layer-v1");
             writer.newLine();
             writer.write("mode=" + System.getProperty("tlc.validation.mode", "unknown"));
             writer.newLine();
+            if (fingerprintsEnabled()) {
+                writer.write("polynomial=" + Long.toUnsignedString(tlc2.util.FP64.getIrredPoly(), 16));
+                writer.newLine();
+            }
             writer.write("variables=");
             for (int i = 0; i < variableNames.length; i++) {
                 if (i > 0) writer.write(",");
@@ -114,7 +184,8 @@ public final class GpuStateSetRecorder {
     }
 
     private static Path layerPath(final int depth) {
-        return validationDir().resolve(String.format("layer-%06d.states", Integer.valueOf(depth)));
+        return validationDir().resolve(String.format("layer-%06d.%s", Integer.valueOf(depth),
+                fingerprintsEnabled() ? "fps" : "states"));
     }
 
     public static void close() {
