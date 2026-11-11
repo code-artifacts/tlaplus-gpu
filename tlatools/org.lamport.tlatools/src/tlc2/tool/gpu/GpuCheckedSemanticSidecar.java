@@ -42,11 +42,15 @@ final class GpuCheckedSemanticSidecar {
     private final GpuCheckedTlaSuccessorIR ir;
     private final boolean gpuSemantic;
     private final boolean unified;
+    private final GpuCheckedInvariantChecker viewHostInvariantChecker;
 
     GpuCheckedSemanticSidecar(final ITool tool, final GpuCheckedExecutionPlan plan,
             final CanonicalFingerprintSet fpSet, final ILiveCheck liveCheck,
             final GpuCheckedTlaSuccessorIR ir,
             final GpuCheckedSemanticDescriptor descriptor) {
+        viewHostInvariantChecker = ir != null && ir.view() != null && descriptor != null
+                && descriptor.hostInvariantOrdinals().length > 0
+                ? GpuCheckedInvariantChecker.hostOnly(tool, descriptor.hostInvariantOrdinals()) : null;
         this.tool = tool;
         this.ir = ir;
         this.gpuSemantic = descriptor != null && descriptor.enabled();
@@ -64,7 +68,7 @@ final class GpuCheckedSemanticSidecar {
                 && liveness && ir != null
                 && ir.hasGpuLivenessActionLabels() && liveCheck != null
                 && liveCheck.supportsGpuActionLabels();
-        this.compactLiveness = gpuLivenessActionLabels && !symmetry
+        this.compactLiveness = viewHostInvariantChecker == null && gpuLivenessActionLabels && !symmetry
                 && ir.supportsCompactLiveness() && liveCheck != null
                 && liveCheck.supportsGpuCsrEdges();
         this.livenessCheckerActionOffsets = gpuLivenessActionLabels
@@ -100,7 +104,7 @@ final class GpuCheckedSemanticSidecar {
     }
 
     boolean needsEdgeChecks() {
-        return hostActionPropertyOrdinals.length > 0 || liveness;
+        return viewHostInvariantChecker != null || hostActionPropertyOrdinals.length > 0 || liveness;
     }
 
     boolean needsStutteringEdges() {
@@ -108,7 +112,7 @@ final class GpuCheckedSemanticSidecar {
     }
 
     boolean needsDecodedEdgeChecks() {
-        return hostActionPropertyOrdinals.length > 0
+        return viewHostInvariantChecker != null || hostActionPropertyOrdinals.length > 0
                 || (liveness && !compactLiveness);
     }
 
@@ -190,6 +194,9 @@ final class GpuCheckedSemanticSidecar {
             throw new IllegalArgumentException("invalid checked GPU source ordinal");
         }
         final TLCState source = batch.sources[sourceOrdinal];
+        if (viewHostInvariantChecker != null && !syntheticStuttering) {
+            viewHostInvariantChecker.check(target);
+        }
         if (!syntheticStuttering || unified) {
             if (!tool.isGoodState(target)) {
                 throw new GpuTlaCheckedFrontier.SemanticCheckException(

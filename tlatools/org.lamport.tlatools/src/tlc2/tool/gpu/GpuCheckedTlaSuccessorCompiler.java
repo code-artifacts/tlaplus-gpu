@@ -12,6 +12,7 @@ import tla2sany.semantic.ExprOrOpArgNode;
 import tla2sany.semantic.FormalParamNode;
 import tla2sany.semantic.LetInNode;
 import tla2sany.semantic.OpApplNode;
+import tla2sany.semantic.OpArgNode;
 import tla2sany.semantic.OpDeclNode;
 import tla2sany.semantic.OpDefNode;
 import tla2sany.semantic.SemanticNode;
@@ -159,6 +160,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         compileLivenessActions(tool, vars, liveCheck, builder, deviceActionProperties);
         compileLivenessStates(tool, vars, liveCheck, builder);
+        builder.setView(GpuCheckedView.compile(tool, vars));
         return builder.build();
     }
 
@@ -514,7 +516,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                     final SymbolNode op = appl.getOperator();
                     if (op.getKind() == ASTConstants.UserDefinedOpKind
                             && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
-                        final OpDefNode def = (OpDefNode) op;
+                        final OpDefNode def = nonRecursive((OpDefNode) op);
                         lexicalContext = compiler.tool.getOpContext(def,
                                 appl.getArgs(), lexicalContext, true);
                         node = def.getBody();
@@ -613,7 +615,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             final ExprOrOpArgNode[] args = appl.getArgs();
             if (op.getKind() == ASTConstants.UserDefinedOpKind
                     && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
-                final OpDefNode def = (OpDefNode) op;
+                final OpDefNode def = nonRecursive((OpDefNode) op);
                 return compileRelation(def.getBody(), tool.getOpContext(def, args, lexicalContext, true));
             }
             final int opcode = BuiltInOPs.getOpCode(op.getName());
@@ -717,9 +719,17 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         final OpApplNode appl = (OpApplNode) node;
         final SymbolNode op = appl.getOperator();
         final ExprOrOpArgNode[] args = appl.getArgs();
+        if (op.getKind() == ASTConstants.ConstantDeclKind
+                || op.getKind() == ASTConstants.FormalParamKind) {
+            final OpDefNode substituted = substitutedOperator(op, lexicalContext);
+            if (substituted != null) {
+                return expandPredicate(substituted.getBody(),
+                        tool.getOpContext(substituted, args, lexicalContext, true), input);
+            }
+        }
         if (op.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
-            final OpDefNode def = (OpDefNode) op;
+            final OpDefNode def = nonRecursive((OpDefNode) op);
             return expandPredicate(def.getBody(), tool.getOpContext(def, args, lexicalContext, true), input);
         }
 
@@ -854,7 +864,8 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                     nextBoundIndex, nextFormalIndex);
         }
 
-        final Object domain = tool.eval(bound, bindingContext);
+        final Object domain = tool.eval(bound,
+                GpuCheckedTlaIRCompiler.evaluationContext(bindingContext));
         if (!(domain instanceof Enumerable)) {
             throw unsupported("bounded existential domain is not finite/enumerable: " + bound);
         }
@@ -902,7 +913,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         final SymbolNode operator = appl.getOperator();
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
-            final OpDefNode def = (OpDefNode) operator;
+            final OpDefNode def = nonRecursive((OpDefNode) operator);
             return containsComposition(def.getBody(),
                     tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
         }
@@ -957,7 +968,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
-            final OpDefNode def = (OpDefNode) operator;
+            final OpDefNode def = nonRecursive((OpDefNode) operator);
             return dependsOnDynamicBinding(def.getBody(),
                     tool.getOpContext(def, appl.getArgs(), lexicalContext, true), bindings);
         }
@@ -1007,7 +1018,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                 return dynamicDomain(substitution.expression, substitution.context);
             }
             if (bound instanceof OpDefNode) {
-                final OpDefNode def = (OpDefNode) bound;
+                final OpDefNode def = nonRecursive((OpDefNode) bound);
                 return dynamicDomain(def.getBody(),
                         tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
             }
@@ -1025,7 +1036,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                         (GpuCheckedTlaIRCompiler.GpuSubstitution) bound;
                 return dynamicDomain(substitution.expression, substitution.context);
             }
-            final OpDefNode def = (OpDefNode) op;
+            final OpDefNode def = nonRecursive((OpDefNode) op);
             return dynamicDomain(def.getBody(), tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
         }
         final tla2sany.semantic.ExprNode[] bounds = appl.getBdedQuantBounds();
@@ -1121,7 +1132,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                 throw new IllegalStateException("GPU successor binding classification drifted: " + binding.node);
             }
             final boolean[] dependencies = new boolean[vars.length];
-            final SemanticNode dependencyExpr = bindingDependencyExpression(binding.node);
+            final SemanticNode dependencyExpr = bindingDependencyExpression(binding.node, binding.context);
             if (dependencyExpr != null) {
                 collectNextStateDependencies(dependencyExpr, binding.context, dependencies);
             }
@@ -1203,14 +1214,14 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         return false;
     }
 
-    private SemanticNode bindingDependencyExpression(final SemanticNode node) {
+    private SemanticNode bindingDependencyExpression(final SemanticNode node, final Context lexicalContext) {
         if (node == null || node.getKind() != ASTConstants.OpApplKind) return null;
         final OpApplNode appl = (OpApplNode) node;
         final int opcode = BuiltInOPs.getOpCode(appl.getOperator().getName());
         final ExprOrOpArgNode[] args = appl.getArgs();
         if ((opcode != OPCODE_eq && opcode != OPCODE_in) || args.length != 2) return null;
-        if (primeVariableIndex(args[0]) != null) return args[1];
-        if (opcode == OPCODE_eq && primeVariableIndex(args[1]) != null) return args[0];
+        if (primeVariableIndex(args[0], lexicalContext) != null) return args[1];
+        if (opcode == OPCODE_eq && primeVariableIndex(args[1], lexicalContext) != null) return args[0];
         return null;
     }
 
@@ -1245,7 +1256,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             }
         }
         if (BuiltInOPs.getOpCode(operator.getName()) == OPCODE_prime) {
-            final Integer dependency = primeVariableIndex(appl);
+            final Integer dependency = primeVariableIndex(appl, lexicalContext);
             if (dependency == null) {
                 throw unsupported("prime dependency is not a state variable: " + node);
             }
@@ -1254,7 +1265,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
-            final OpDefNode def = (OpDefNode) operator;
+            final OpDefNode def = nonRecursive((OpDefNode) operator);
             collectNextStateDependencies(def.getBody(),
                     tool.getOpContext(def, appl.getArgs(), lexicalContext, true), dependencies);
             return;
@@ -1276,10 +1287,10 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         final int opcode = BuiltInOPs.getOpCode(appl.getOperator().getName());
         final ExprOrOpArgNode[] args = appl.getArgs();
         if ((opcode == OPCODE_eq || opcode == OPCODE_in) && args.length == 2) {
-            Integer primeVar = primeVariableIndex(args[0]);
+            Integer primeVar = primeVariableIndex(args[0], lexicalContext);
             SemanticNode valueOrDomain = args[1];
             if (primeVar == null && opcode == OPCODE_eq) {
-                primeVar = primeVariableIndex(args[1]);
+                primeVar = primeVariableIndex(args[1], lexicalContext);
                 valueOrDomain = args[0];
             }
             if (primeVar != null) {
@@ -1339,7 +1350,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         final SymbolNode operator = appl.getOperator();
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
-            final OpDefNode def = (OpDefNode) operator;
+            final OpDefNode def = nonRecursive((OpDefNode) operator);
             return markUnchanged(def.getBody(), tool.getOpContext(def, appl.getArgs(), lexicalContext, true),
                     boundNextVars);
         }
@@ -1406,7 +1417,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         if (opcode == OPCODE_prime || opcode == OPCODE_unchanged) return true;
         if (op.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
-            final OpDefNode def = (OpDefNode) op;
+            final OpDefNode def = nonRecursive((OpDefNode) op);
             return requiresNextState(def.getBody(), tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
         }
         for (ExprOrOpArgNode arg : appl.getArgs()) {
@@ -1415,9 +1426,30 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         return false;
     }
 
-    private Integer primeVariableIndex(final SemanticNode node) {
+    private OpDefNode substitutedOperator(final SymbolNode symbol, final Context lexicalContext) {
+        Object value = tool.lookup(symbol,
+                GpuCheckedTlaIRCompiler.evaluationContext(lexicalContext), false);
+        while (value instanceof LazyValue) {
+            final LazyValue lazy = (LazyValue) value;
+            if (!(lazy.expr instanceof OpArgNode)) return null;
+            value = tool.lookup(((OpArgNode) lazy.expr).getOp(), lazy.con, false);
+        }
+        return value instanceof OpDefNode ? nonRecursive((OpDefNode) value) : null;
+    }
+
+    private Integer primeVariableIndex(final SemanticNode node, final Context lexicalContext) {
         if (node.getKind() != ASTConstants.OpApplKind) return null;
         final OpApplNode appl = (OpApplNode) node;
+        final Object bound = lexicalContext.lookup(appl.getOperator());
+        if (bound instanceof LazyValue) {
+            final LazyValue lazy = (LazyValue) bound;
+            return primeVariableIndex(lazy.expr, lazy.con);
+        }
+        if (bound instanceof GpuCheckedTlaIRCompiler.GpuSubstitution) {
+            final GpuCheckedTlaIRCompiler.GpuSubstitution substitution =
+                    (GpuCheckedTlaIRCompiler.GpuSubstitution) bound;
+            return primeVariableIndex(substitution.expression, substitution.context);
+        }
         if (BuiltInOPs.getOpCode(appl.getOperator().getName()) != OPCODE_prime) return null;
         final ExprOrOpArgNode[] args = appl.getArgs();
         if (args.length != 1 || args[0].getKind() != ASTConstants.OpApplKind) return null;
@@ -1560,6 +1592,14 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             this.changedTargets = new ArrayList<Atom>(source.changedTargets);
             this.relationPredicates = new ArrayList<RelationPredicate>(source.relationPredicates);
         }
+    }
+
+    private static OpDefNode nonRecursive(final OpDefNode definition) {
+        if (definition.getInRecursive()) {
+            throw unsupported("recursive operator requires GPU call-frame support: "
+                    + definition.getName() + " at " + definition.getLocation());
+        }
+        return definition;
     }
 
     private static UnsupportedOperationException unsupported(final String message) {

@@ -10,6 +10,8 @@ import tlc2.tool.TLCState;
 final class GpuHostCsrBuilder {
     private final OrderOfSolution[] solutions;
     final int[] actionOffsets;
+    final int actionBitCount;
+    final int actionWordCount;
     final int[] stateOffsets;
     final long[][] tableauMasks;
 
@@ -37,11 +39,13 @@ final class GpuHostCsrBuilder {
                 tableauMasks[checker][node] = 1L << states++;
             }
         }
-        if (actions > Long.SIZE || states > Long.SIZE) throw capacity();
+        if (states > Long.SIZE) throw capacity();
+        actionBitCount = actions;
+        actionWordCount = Math.max(1, Math.toIntExact((actions + 63L) / 64L));
     }
 
     private static UnsupportedOperationException capacity() {
-        return new UnsupportedOperationException("canonical-ID CSR requires at most 64 action/state/tableau label bits");
+        return new UnsupportedOperationException("canonical-ID CSR requires at most 64 state/tableau label bits");
     }
 
     ByteBuffer build(final ITool tool, final TLCState[] sources,
@@ -56,9 +60,9 @@ final class GpuHostCsrBuilder {
             throw new IllegalArgumentException("mismatched canonical-ID edge batch");
         }
         final long[] stateLabels = new long[count];
-        final long[] selfLabels = new long[count];
+        final long[] selfLabels = new long[Math.multiplyExact(count, actionWordCount)];
         final boolean[] selfPresent = new boolean[count];
-        final long[] edgeLabels = new long[edges];
+        final long[] edgeLabels = new long[Math.multiplyExact(edges, actionWordCount)];
         final int[] offsets = new int[count + 1];
         for (int source = 0; source < count; source++) {
             if (sources[source] == null || sourceIds[source] <= 0) {
@@ -86,22 +90,25 @@ final class GpuHostCsrBuilder {
                     || (stuttering[edge] && targetIds[edge] != sourceIds[source])) {
                 throw new IllegalArgumentException("invalid canonical edge identity");
             }
-            long labels = 0L;
+            final int labelBase = Math.multiplyExact(edge, actionWordCount);
             for (int checker = 0; checker < solutions.length; checker++) {
                 final boolean[] checked = solutions[checker].checkAction(
                         tool, sources[source], targets[edge]);
                 for (int bit = 0; bit < checked.length; bit++) {
-                    if (checked[bit]) labels |= 1L << (actionOffsets[checker] + bit);
+                    final int index = actionOffsets[checker] + bit;
+                    if (checked[bit]) edgeLabels[labelBase + (index >>> 6)] |= 1L << (index & 63);
                 }
             }
             if (stuttering[edge]) {
-                if (selfPresent[source] && selfLabels[source] != labels) {
-                    throw new IllegalStateException("inconsistent synthetic stuttering labels");
+                final int selfBase = source * actionWordCount;
+                for (int word = 0; word < actionWordCount; word++) {
+                    if (selfPresent[source] && selfLabels[selfBase + word] != edgeLabels[labelBase + word]) {
+                        throw new IllegalStateException("inconsistent synthetic stuttering labels");
+                    }
+                    selfLabels[selfBase + word] = edgeLabels[labelBase + word];
                 }
                 selfPresent[source] = true;
-                selfLabels[source] = labels;
             } else {
-                edgeLabels[edge] = labels;
                 offsets[source + 1]++;
                 ordinaryEdges++;
             }
@@ -110,11 +117,13 @@ final class GpuHostCsrBuilder {
             if (!selfPresent[source]) throw new IllegalStateException("missing synthetic stuttering edge");
             offsets[source + 1] += offsets[source];
         }
-        // Match the native v2 CSR packet ABI; no fingerprint is used to deduplicate here.
+        // v2 retains the compact ABI. v4 adds explicit multiword action dimensions.
+        // State IDs/topology are identical; these labels never deduplicate states.
+        final int headerWords = actionWordCount == 1 ? 16 : 18;
         final int[] positions = new int[8];
-        final long[] lengths = { count * 8L, count * 4L, count * 8L, count * 8L,
-                count, (count + 1L) * 4L, ordinaryEdges * 4L, ordinaryEdges * 8L };
-        long bytes = 16L * Long.BYTES;
+        final long[] lengths = { count * 8L, count * 4L, count * 8L, count * 8L * actionWordCount,
+                count, (count + 1L) * 4L, ordinaryEdges * 4L, ordinaryEdges * 8L * actionWordCount };
+        long bytes = headerWords * (long) Long.BYTES;
         for (int section = 0; section < lengths.length; section++) {
             bytes = (bytes + 7L) & ~7L;
             positions[section] = Math.toIntExact(bytes);
@@ -124,7 +133,11 @@ final class GpuHostCsrBuilder {
         final ByteBuffer packet = ByteBuffer.allocateDirect(Math.toIntExact(bytes))
                 .order(ByteOrder.nativeOrder());
         packet.putLong(0, 0x4750554353523031L);
-        packet.putLong(8, 2L);
+        packet.putLong(8, actionWordCount == 1 ? 2L : 4L);
+        if (actionWordCount > 1) {
+            packet.putLong(128, actionBitCount);
+            packet.putLong(136, actionWordCount);
+        }
         packet.putLong(16, -1L);
         packet.putLong(32, count);
         packet.putLong(40, ordinaryEdges);
@@ -136,7 +149,10 @@ final class GpuHostCsrBuilder {
             packet.putLong(positions[0] + source * 8, sourceFingerprints[source]);
             packet.putInt(positions[1] + source * 4, sourceIds[source]);
             packet.putLong(positions[2] + source * 8, stateLabels[source]);
-            packet.putLong(positions[3] + source * 8, selfLabels[source]);
+            for (int word = 0; word < actionWordCount; word++) {
+                final int index = source * actionWordCount + word;
+                packet.putLong(positions[3] + index * 8, selfLabels[index]);
+            }
             packet.put(positions[4] + source, (byte) 1);
         }
         for (int source = 0; source <= count; source++) {
@@ -147,7 +163,10 @@ final class GpuHostCsrBuilder {
             if (stuttering[edge]) continue;
             final int index = cursor[sourceOrdinals[edge]]++;
             packet.putInt(positions[6] + index * 4, targetIds[edge]);
-            packet.putLong(positions[7] + index * 8, edgeLabels[edge]);
+            for (int word = 0; word < actionWordCount; word++) {
+                packet.putLong(positions[7] + (index * actionWordCount + word) * 8,
+                        edgeLabels[edge * actionWordCount + word]);
+            }
         }
         return packet;
     }

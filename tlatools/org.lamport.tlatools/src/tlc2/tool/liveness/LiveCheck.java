@@ -52,6 +52,7 @@ public class LiveCheck implements ILiveCheck {
 	private final ILiveChecker[] checker;
 	private final OrderOfSolution[] solutions;
 	private GpuOffHeapCsrGraph gpuCsrGraph;
+	private GpuHostCsrBuilder unifiedCsrLabels;
 	private volatile boolean gpuCsrMaterialized;
 	private volatile boolean gpuCsrDirectChecked;
 	private long gpuProvenFalseActionLabels;
@@ -221,11 +222,16 @@ public class LiveCheck implements ILiveCheck {
 	public boolean supportsUnifiedGpuEdges() {
 		if (!supportsGpuCsrEdges()) return false;
 		try {
-			new GpuHostCsrBuilder(solutions);
+			unifiedCsrLabels();
 			return true;
 		} catch (UnsupportedOperationException capacity) {
 			return false;
 		}
+	}
+
+	private synchronized GpuHostCsrBuilder unifiedCsrLabels() {
+		if (unifiedCsrLabels == null) unifiedCsrLabels = new GpuHostCsrBuilder(solutions);
+		return unifiedCsrLabels;
 	}
 
 	@Override
@@ -233,7 +239,7 @@ public class LiveCheck implements ILiveCheck {
 			final int[] sourceIds, final long[] sourceFingerprints,
 			final int[] sourceOrdinals, final TLCState[] targets,
 			final int[] targetIds, final boolean[] stuttering, final int depth) throws IOException {
-		final GpuHostCsrBuilder labels = new GpuHostCsrBuilder(solutions);
+		final GpuHostCsrBuilder labels = unifiedCsrLabels();
 		addNextGpuCsr(labels.build(tool, sources, sourceIds, sourceFingerprints,
 				sourceOrdinals, targets, targetIds, stuttering), depth,
 				labels.actionOffsets, labels.stateOffsets, labels.tableauMasks);
@@ -387,6 +393,10 @@ public class LiveCheck implements ILiveCheck {
 
 	private synchronized void materializeGpuCsrGraph() throws IOException {
 		if (gpuCsrGraph == null || gpuCsrMaterialized) return;
+		if (gpuCsrGraph.actionWordCount() > 1) {
+			throw new UnsupportedOperationException("multiword canonical-ID CSR requires direct checking; "
+					+ "DiskGraph materialization is unavailable");
+		}
 		final int configured = Math.max(1, Integer.getInteger(
 				"tlc.gpu.checked.liveness.workers", checker.length));
 		final int workers = Math.min(checker.length, configured);

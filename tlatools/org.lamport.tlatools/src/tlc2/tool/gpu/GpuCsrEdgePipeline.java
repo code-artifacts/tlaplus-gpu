@@ -12,18 +12,20 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
     static final int MIN_VERSION = 2;
     static final int HEADER_WORDS = 16;
 
-    private static final Item STOP = new Item(null, -1);
-
-    private final GpuCheckedSemanticSidecar sidecar;
-    private final boolean semanticLibrary;
+    interface PacketConsumer { void accept(ByteBuffer packet, int depth); }
+    interface PacketReleaser { void release(ByteBuffer packet); }
+    private final PacketConsumer packetConsumer;
+    private final PacketReleaser packetReleaser;
+    private final Runnable beforeAdmission;
     private final BlockingQueue<Item> queue;
     private final Thread consumer;
     private final Object completion = new Object();
-    private volatile RuntimeException failure;
+    private volatile Throwable failure;
     private volatile int depth;
     private long submitted;
     private long completed;
     private boolean closed;
+    private boolean consumerExited;
 
     GpuCsrEdgePipeline(final GpuCheckedSemanticSidecar sidecar,
             final GpuCheckedTlaSuccessorIR ir) {
@@ -31,8 +33,19 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
             throw new IllegalArgumentException(
                     "GPU CSR pipeline requires compact liveness metadata");
         }
-        this.sidecar = sidecar;
-        this.semanticLibrary = GpuCheckedNativeBackend.usesSemanticLibrary();
+        final boolean semanticLibrary = GpuCheckedNativeBackend.usesSemanticLibrary();
+        final int failPacket = Boolean.getBoolean("tlc.gpu.checked.test.hooks")
+                ? Integer.getInteger("tlc.gpu.checked.test.csr.fail.packet", -1) : -1;
+        this.packetConsumer = new PacketConsumer() {
+            private int packets;
+            public void accept(final ByteBuffer packet, final int currentDepth) {
+                if (++packets == failPacket) throw new IllegalStateException("injected CSR consumer failure");
+                sidecar.addCsrEdges(packet, currentDepth);
+            }
+        };
+        this.packetReleaser = packet -> GpuCheckedNativeBackend.releaseCsrBuffer(
+                semanticLibrary, (int) packet.getLong(2 * Long.BYTES));
+        this.beforeAdmission = () -> { };
         this.queue = new ArrayBlockingQueue<Item>(Math.max(2,
                 Integer.getInteger("tlc.gpu.checked.csr.ring.slots", 2)));
         this.consumer = new Thread(this::consume,
@@ -41,14 +54,27 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
         this.consumer.start();
     }
 
+    // Package-local deterministic ownership tests; the production constructor
+    // always uses the real sidecar and JNI ring release.
+    GpuCsrEdgePipeline(final PacketConsumer handler, final PacketReleaser releaser,
+            final int capacity, final Runnable admission) {
+        packetConsumer = handler;
+        packetReleaser = releaser;
+        beforeAdmission = admission;
+        queue = new ArrayBlockingQueue<Item>(capacity);
+        consumer = new Thread(this::consume, "TLC-GPU-CSR-Test");
+        consumer.start();
+    }
+
     void beginDepth(final int currentDepth) {
-        checkFailure();
-        depth = currentDepth;
+        synchronized (completion) {
+            checkAdmission();
+            depth = currentDepth;
+        }
     }
 
     /** Called directly by JNI; keep this method public and allocation-light. */
     public void acceptNativeCsr(final ByteBuffer nativeBuffer) {
-        checkFailure();
         if (nativeBuffer == null || !nativeBuffer.isDirect()) {
             throw new IllegalArgumentException(
                     "checked GPU CSR packet must be a direct buffer");
@@ -56,35 +82,39 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
         final ByteBuffer packet = nativeBuffer.duplicate()
                 .order(ByteOrder.nativeOrder());
         validateHeader(packet);
+        beforeAdmission.run();
+        final Item item = new Item(packet, depth);
         synchronized (completion) {
-            if (closed) {
-                throw new IllegalStateException("GPU CSR pipeline is closed");
+            checkAdmission();
+            while (!queue.offer(item)) {
+                try { completion.wait(); }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    final IllegalStateException error = new IllegalStateException(
+                            "interrupted while enqueuing a GPU CSR packet", e);
+                    recordFailure(error);
+                    throw error;
+                }
+                checkAdmission();
             }
+            // Admission and failure share this monitor. A normal callback return
+            // transfers ownership; on any pre-admission throw JNI still owns it.
             submitted++;
-        }
-        try {
-            queue.put(new Item(packet, depth));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            release(packet);
-            synchronized (completion) {
-                completed++;
-                completion.notifyAll();
-            }
-            throw new IllegalStateException(
-                    "interrupted while enqueuing a GPU CSR packet", e);
+            completion.notifyAll();
         }
     }
 
     void awaitDrained() {
         synchronized (completion) {
-            while (completed < submitted && failure == null) {
+            while (completed < submitted || (failure != null && !consumerExited)) {
                 try {
                     completion.wait();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new IllegalStateException(
+                    final IllegalStateException error = new IllegalStateException(
                             "interrupted while draining GPU CSR packets", e);
+                    recordFailure(error);
+                    throw error;
                 }
             }
         }
@@ -94,12 +124,20 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
     private void consume() {
         try {
             while (true) {
-                final Item item = queue.take();
-                if (item == STOP) return;
+                final Item item;
+                synchronized (completion) {
+                    while (queue.isEmpty() && !closed && failure == null) completion.wait();
+                    if (queue.isEmpty()) return;
+                    item = queue.remove();
+                    completion.notifyAll();
+                }
                 try {
-                    sidecar.addCsrEdges(item.packet, item.depth);
+                    if (failure == null) packetConsumer.accept(item.packet, item.depth);
+                } catch (RuntimeException | Error error) {
+                    recordFailure(error);
                 } finally {
-                    release(item.packet);
+                    try { packetReleaser.release(item.packet); }
+                    catch (RuntimeException | Error error) { recordFailure(error); }
                     synchronized (completion) {
                         completed++;
                         completion.notifyAll();
@@ -110,36 +148,31 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
             Thread.currentThread().interrupt();
             recordFailure(new IllegalStateException(
                     "GPU CSR consumer was interrupted", e));
-        } catch (RuntimeException e) {
-            recordFailure(e);
-            Item item;
-            while ((item = queue.poll()) != null && item != STOP) {
-                release(item.packet);
-                synchronized (completion) {
-                    completed++;
-                }
-            }
+        } finally {
             synchronized (completion) {
+                consumerExited = true;
                 completion.notifyAll();
             }
         }
     }
 
-    private void recordFailure(final RuntimeException error) {
-        failure = error;
+    private void recordFailure(final Throwable error) {
         synchronized (completion) {
+            if (failure == null) failure = error;
+            else if (failure != error) failure.addSuppressed(error);
             completion.notifyAll();
         }
     }
 
     private void checkFailure() {
-        final RuntimeException error = failure;
-        if (error != null) throw error;
+        final Throwable error = failure;
+        if (error instanceof Error) throw (Error) error;
+        if (error != null) throw (RuntimeException) error;
     }
 
-    private void release(final ByteBuffer packet) {
-        final int slot = (int) packet.getLong(2 * Long.BYTES);
-        GpuCheckedNativeBackend.releaseCsrBuffer(semanticLibrary, slot);
+    private void checkAdmission() {
+        checkFailure();
+        if (closed) throw new IllegalStateException("GPU CSR pipeline is closed");
     }
 
     static void validateHeader(final ByteBuffer packet) {
@@ -152,6 +185,10 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
         final long magic = packet.getLong(0);
         final long version = packet.getLong(Long.BYTES);
         if (magic != MAGIC || version < MIN_VERSION || version > VERSION) {
+            if (magic == MAGIC && version == 4) {
+                throw new IllegalStateException("multiword CSR v4 requires host canonical-ID ingestion; "
+                        + "the native ring accepts single-word v2/v3 packets");
+            }
             throw new IllegalStateException(
                     "checked GPU CSR packet has an invalid header (magic=0x"
                     + Long.toHexString(magic) + ", version=" + version
@@ -170,17 +207,20 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
 
     @Override
     public void close() {
-        if (closed) return;
-        awaitDrained();
-        closed = true;
-        try {
-            queue.put(STOP);
-            consumer.join();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException(
-                    "interrupted while closing GPU CSR pipeline", e);
+        synchronized (completion) {
+            closed = true;
+            completion.notifyAll();
         }
+        boolean interrupted = false;
+        while (consumer.isAlive()) {
+            try { consumer.join(); }
+            catch (InterruptedException e) {
+                interrupted = true;
+                recordFailure(new IllegalStateException(
+                        "interrupted while closing GPU CSR pipeline", e));
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
         checkFailure();
     }
 

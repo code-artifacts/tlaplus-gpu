@@ -138,6 +138,7 @@ public final class GpuCheckedExecutionPlan {
             unsupported.remove(Requirement.SYMMETRY);
             unsupported.remove(Requirement.DEADLOCK_CHECKING);
             unsupported.remove(Requirement.LIVENESS);
+            if (isUnifiedRequested()) unsupported.remove(Requirement.VIEW);
             if (!unsupported.isEmpty()) {
                 throw new UnsupportedOperationException(
                         "GPU checked-auto execution does not yet preserve TLC semantics for: "

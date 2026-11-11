@@ -17,13 +17,22 @@ public class GpuCsrEdgePipelineTest {
 
     @Test
     public void rejectsUnknownProtocolVersionsWithTheSupportedRange() {
-        for (int version : new int[] { 1, 4 }) {
+        for (int version : new int[] { 1, 5 }) {
             final ByteBuffer packet = nativePacket(3);
             packet.putLong(8, version);
             final String error = rejected(packet);
             assertTrue(error.contains("version=" + version));
             assertTrue(error.contains("supported=2..3"));
         }
+    }
+
+    @Test
+    public void rejectsWideHostPacketsAtTheSingleWordNativeRing() {
+        final ByteBuffer packet = nativePacket(3);
+        packet.putLong(8, 4);
+        final String error = rejected(packet);
+        assertTrue(error.contains("multiword CSR v4"));
+        assertTrue(error.contains("host canonical-ID ingestion"));
     }
 
     @Test

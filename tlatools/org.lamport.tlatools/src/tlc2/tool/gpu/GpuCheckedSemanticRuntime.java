@@ -70,6 +70,7 @@ public final class GpuCheckedSemanticRuntime {
     }
 
     public static synchronized void fail(final String message) {
+        if (state == State.FAILED) return;
         state = State.FAILED;
         reason = message;
     }
@@ -102,6 +103,12 @@ public final class GpuCheckedSemanticRuntime {
 
     public static String reason() {
         return reason;
+    }
+
+    static void requireNotFailed() {
+        if (state == State.FAILED) {
+            throw new IllegalStateException("checked GPU runtime is FAILED: " + reason);
+        }
     }
 
     /** Classifies the status word returned by the checked native backend. */

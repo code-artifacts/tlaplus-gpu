@@ -186,11 +186,13 @@ public final class GpuTlaCheckedFrontier {
                 "tlc.gpu.generic.gpu.segment.java.batch.bytes", 67108864));
         final boolean captureStuttering = plan != null
                 && plan.requirements().contains(Requirement.LIVENESS);
+        final boolean viewHostChecks = ir.view() != null && descriptor != null
+                && descriptor.hostInvariantOrdinals().length > 0;
         final boolean captureEdges = captureStuttering || (ir != null
-                && ir.hostActionPropertyOrdinals().length > 0);
+                && ir.hostActionPropertyOrdinals().length > 0) || viewHostChecks;
         final boolean unified = descriptor != null && descriptor.unified();
         final boolean cpuLiveLabels = unified && !descriptor.gpuLivenessLabels();
-        final boolean compactEdges = !cpuLiveLabels && captureStuttering && ir != null
+        final boolean compactEdges = !viewHostChecks && !cpuLiveLabels && captureStuttering && ir != null
                 && ir.hostActionPropertyOrdinals().length == 0
                 && ir.supportsCompactLiveness()
                 && (plan == null || !plan.requirements()
@@ -253,10 +255,20 @@ public final class GpuTlaCheckedFrontier {
     }
 
     public static void loadInitial(final CheckedValueEncoder.EncodedSemanticState initial,
-            final TLCState initialState) {
+            final TLCState initialState, final GpuCheckedTlaSuccessorIR ir) {
         baseHeapWords = initial.heap.length;
         variableNames = initial.variableNames.clone();
         semanticTemplate = initial;
+        if (ir.view() != null) {
+            cacheProgram(ir);
+            final GpuCheckedView view = ir.view();
+            GPUCheckedKernel.semanticViewConfigure(GpuCheckedView.VERSION, view.mode,
+                    variableCount, view.variables, view.program(ir, cachedExprProgram),
+                    view.mode == GpuCheckedView.EXPRESSION ? cachedConstantHeap : new long[0]);
+            System.out.println("GPU VIEW identity: mode=" + view.mode
+                    + ", variables=" + Arrays.toString(view.variables)
+                    + ", fingerprint+digest=VIEW, state=complete");
+        }
         GpuCheckedNativeBackend.genericFrontierLoadInitial(initial.heap, toLongRoots(initial.roots));
         // CPU validates initial properties. In unified mode only GPU visited
         // registers identities; CPU FPSet is not consulted for initial deduplication.
@@ -298,7 +310,7 @@ public final class GpuTlaCheckedFrontier {
                 && descriptor.enabled();
         if (gpuSemantic) {
             acceptedBatchChecker = GpuTlaCheckedFrontier::checkGpuSemanticBatch;
-            if (descriptor.unified() && descriptor.hostInvariantOrdinals().length > 0) {
+            if (descriptor.unified() && ir.view() == null && descriptor.hostInvariantOrdinals().length > 0) {
                 symmetryInvariantChecker = GpuCheckedInvariantChecker.hostOnly(
                         tool, descriptor.hostInvariantOrdinals());
                 symmetryInvariantChecker.report(false);
@@ -392,6 +404,7 @@ public final class GpuTlaCheckedFrontier {
     }
 
     public static int step(final GpuCheckedTlaSuccessorIR ir) {
+        GpuCheckedSemanticRuntime.requireNotFailed();
         if (segmented) {
             return stepSegmented(ir);
         }
@@ -408,6 +421,7 @@ public final class GpuTlaCheckedFrontier {
     }
 
     public static int drain(final GpuCheckedTlaSuccessorIR ir) {
+        GpuCheckedSemanticRuntime.requireNotFailed();
         if (segmented) {
             final int maxDepth = Integer.getInteger("tlc.gpu.generic.max.depth", 1000000);
             int frontier = currentFrontierSize > Integer.MAX_VALUE ? Integer.MAX_VALUE
@@ -519,8 +533,6 @@ public final class GpuTlaCheckedFrontier {
 
     private static int stepGpuSegmented(final GpuCheckedTlaSuccessorIR ir) {
         if (gpuCurrentSegments.isEmpty()) {
-            currentFrontierSize = 0L;
-            GpuCheckedNativeBackend.genericFrontierCommitLayer(0);
             return 0;
         }
         cacheProgram(ir);
@@ -598,14 +610,17 @@ public final class GpuTlaCheckedFrontier {
         final long drainStarted = timings ? System.nanoTime() : 0L;
         if (csrPipeline != null) csrPipeline.awaitDrained();
         final long drainNanos = timings ? System.nanoTime() - drainStarted : 0L;
-        gpuCurrentSegments = gpuNextSegments;
-        gpuNextSegments = new ArrayDeque<GpuHostBatch>();
-        currentFrontierSize = nextSize;
         if (nextSize > Integer.MAX_VALUE) {
             throw new IllegalStateException("CPU frontier size exceeds the current Java progress counter range");
         }
-        frontierDepth = nextDepth;
+        final Deque<GpuHostBatch> empty = new ArrayDeque<GpuHostBatch>();
         GpuCheckedNativeBackend.genericFrontierCommitLayer((int) nextSize);
+        // All checks and CSR ingestion completed. Publish Java ownership only
+        // after JNI returns successfully; any exception is terminal, not rollback.
+        gpuCurrentSegments = gpuNextSegments;
+        gpuNextSegments = empty;
+        currentFrontierSize = nextSize;
+        frontierDepth = nextDepth;
         if (timings) {
             System.out.println("GPU checked layer timing: depth=" + nextDepth
                     + ", segments=" + inputSegments + ", nativeWallMs=" + nativeNanos / 1.0e6
@@ -615,6 +630,16 @@ public final class GpuTlaCheckedFrontier {
         }
         if (nextSize == 0L && symmetryInvariantChecker != null) symmetryInvariantChecker.report(true);
         return (int) nextSize;
+    }
+
+    static void abortLayer(final Throwable primary) {
+        gpuNextSegments.clear();
+        if (csrPipeline != null) {
+            try { csrPipeline.close(); }
+            catch (RuntimeException | Error cleanup) {
+                if (cleanup != primary) primary.addSuppressed(cleanup);
+            }
+        }
     }
 
     private static void processEdgeBatches(final GpuHostBatch input,

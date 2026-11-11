@@ -120,7 +120,7 @@ public final class GpuCheckedAutoFrontier {
                 GpuTlaCheckedFrontier.configureSemanticChecks(
                         tool, plan, fpSet, liveCheck, ir,
                         semanticDescriptor);
-                GpuTlaCheckedFrontier.loadInitial(encoded, state);
+                GpuTlaCheckedFrontier.loadInitial(encoded, state, ir);
                 if (semanticDescriptor.enabled()) {
                     GpuCheckedSemanticRuntime.activate();
                 }
@@ -140,7 +140,7 @@ public final class GpuCheckedAutoFrontier {
                 GpuTlaCheckedFrontier.configureSemanticChecks(
                         tool, plan, fpSet, liveCheck, ir,
                         semanticDescriptor);
-                GpuTlaCheckedFrontier.loadInitial(encoded, state);
+                GpuTlaCheckedFrontier.loadInitial(encoded, state, ir);
             }
         } else {
             GpuTlaCheckedFrontier.appendInitial(encoded, ir);
@@ -165,7 +165,7 @@ public final class GpuCheckedAutoFrontier {
             GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
                     encoded.heap.length + ir.constantHeap().length, ir, plan, semanticDescriptor);
             GpuTlaCheckedFrontier.configureSemanticChecks(tool, plan, null, liveCheck, ir, semanticDescriptor);
-            GpuTlaCheckedFrontier.loadInitial(encoded, state);
+            GpuTlaCheckedFrontier.loadInitial(encoded, state, ir);
             GpuCheckedSemanticRuntime.activate();
         } catch (RuntimeException | UnsatisfiedLinkError failure) {
             GpuCheckedSemanticRuntime.fail("unified initialization failed: " + failure.getMessage());
@@ -194,6 +194,7 @@ public final class GpuCheckedAutoFrontier {
 
     public static int step() {
         ensureReady();
+        if (lastStats.length >= 3 && lastStats[2] == 0L) return 0;
         final long previousDepth = lastStats.length >= 4 ? lastStats[3] : -1L;
         try {
             final int frontier = GpuTlaCheckedFrontier.step(ir);
@@ -204,7 +205,7 @@ public final class GpuCheckedAutoFrontier {
                         "checked-auto did not commit a BFS layer");
             }
             return frontier;
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
             failActive(failure);
             throw failure;
         }
@@ -217,13 +218,14 @@ public final class GpuCheckedAutoFrontier {
             lastStats = GpuTlaCheckedFrontier.stats();
             checkStatus();
             return frontier;
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
             failActive(failure);
             throw failure;
         }
     }
 
     private static void ensureReady() {
+        GpuCheckedSemanticRuntime.requireNotFailed();
         if (ir == null || initialStates == 0L) {
             throw new IllegalStateException("checked-auto is not initialized");
         }
@@ -245,10 +247,11 @@ public final class GpuCheckedAutoFrontier {
         }
     }
 
-    private static void failActive(final RuntimeException failure) {
+    private static void failActive(final Throwable failure) {
         if (GpuCheckedSemanticRuntime.isActive()) {
             GpuCheckedSemanticRuntime.fail(failure.getMessage());
         }
+        GpuTlaCheckedFrontier.abortLayer(failure);
     }
 
     public static long[] stats() {

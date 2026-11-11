@@ -11,10 +11,14 @@ final class GPUCheckedKernel {
 
     static native long[] evalIR(long[] program, long[] heap, long[] currentRoots, long[] nextRoots);
     static native long[] fingerprintState(long[] heap, long[] roots);
+    static native void semanticViewConfigure(int version, int mode, int variableCount,
+            int[] projection, long[] program, long[] constants);
     static native long[] semanticValidationFingerprints(long[] heap, long[] roots,
             int variableCount);
     /** Device test hook; inserts artificial digest pairs into the active table. */
     static native int[] semanticValidationVisitedIds(long[] fingerprints, long[] digests);
+    /** Device oracle hook; uses the active VIEW plan and returns fp,digest. */
+    static native long[] semanticValidationViewIdentity(long[] heap, int[] roots);
     static native long[] deduplicateFingerprints(long[] fingerprints);
     static native long[] expandSuccessors(long[] branchTable, long[] opTable, long[] exprProgram,
             long[] exprStarts, long[] exprLens, long[] heap, long[] currentRoots,

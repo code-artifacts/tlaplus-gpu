@@ -14,7 +14,7 @@ import java.util.List;
 /** One shared, memory-mapped CSR topology produced by checked-auto. */
 final class GpuOffHeapCsrGraph implements AutoCloseable {
     private static final long MAGIC = 0x4750554353523031L;
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
     private static final int MIN_VERSION = 2;
     private static final int HEADER_WORDS = 16;
 
@@ -24,6 +24,8 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
     private final List<Chunk> chunks = new ArrayList<Chunk>();
     private final IntRefMap sources = new IntRefMap(1024);
     private final int[] checkerActionOffsets;
+    private final int actionBitCount;
+    private final int actionWordCount;
     private final int[] checkerStateOffsets;
     private final long[][] tableauNodeMasks;
     private final long growthBytes = Math.max(1L << 20, Long.getLong(
@@ -38,6 +40,13 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
             final int[] checkerStateOffsets,
             final long[][] tableauNodeMasks) throws IOException {
         this.checkerActionOffsets = checkerActionOffsets.clone();
+        int previous = 0;
+        for (int offset : checkerActionOffsets) {
+            if (offset < previous) throw new IllegalArgumentException("unordered action offsets");
+            previous = offset;
+        }
+        actionBitCount = previous;
+        actionWordCount = Math.max(1, Math.toIntExact((previous + 63L) / 64L));
         this.checkerStateOffsets = checkerStateOffsets.clone();
         this.tableauNodeMasks = clone2d(tableauNodeMasks);
         this.file = new File(metadir, "gpu-checked-shared.csr");
@@ -64,6 +73,10 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
         mapped.position(0);
 
         final Chunk chunk = new Chunk(mapped, depth);
+        if (chunk.actionWordCount != actionWordCount
+                || (chunk.actionBitCount >= 0 && chunk.actionBitCount != actionBitCount)) {
+            throw new IllegalArgumentException("CSR action width differs from branch layout");
+        }
         final int chunkIndex = chunks.size();
         sources.ensureCapacity(sourceCount + chunk.sourceCount());
         for (int ordinal = 0; ordinal < chunk.sourceCount(); ordinal++) {
@@ -180,6 +193,8 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
         return new SourceRef(chunks.get(chunk), ordinal);
     }
 
+    int actionWordCount() { return actionWordCount; }
+
     int[] checkerActionOffsets() {
         return checkerActionOffsets;
     }
@@ -206,6 +221,9 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
                 || packet.getLong(Long.BYTES) < MIN_VERSION
                 || packet.getLong(Long.BYTES) > VERSION) {
             throw new IllegalArgumentException("invalid GPU CSR packet header");
+        }
+        if (packet.getLong(8) == 4 && packet.capacity() < 18 * Long.BYTES) {
+            throw new IllegalArgumentException("truncated wide CSR header");
         }
         final long bytes = packet.getLong(14 * Long.BYTES);
         final long sourceCount = packet.getLong(4 * Long.BYTES);
@@ -313,6 +331,15 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
             return chunk.hasSelfLoop(ordinal(vertex));
         }
 
+        long selfActionWord(final int vertex, final int word) {
+            final Chunk chunk = chunk(vertex);
+            return chunk.sourceSelfActionWord(ordinal(vertex), word);
+        }
+
+        long actionWord(final int vertex, final int edge, final int word) {
+            return chunk(vertex).actionWord(edge, word);
+        }
+
         long selfActionLabels(final int vertex) {
             final Chunk chunk = chunk(vertex);
             return chunk.sourceSelfActionMask(ordinal(vertex));
@@ -384,6 +411,9 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
         private final int edgeOffsets;
         private final int targetIds;
         private final int actionLabels;
+        private final int actionWordCount;
+        private final int actionBitCount;
+        private final int headerBytes;
 
         private Chunk(final ByteBuffer data, final int depth) {
             this.data = data;
@@ -396,6 +426,17 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
             this.sourceSelfActionMask = offset(data, 9);
             this.sourceSelfLoopPresence = offset(data, 10);
             final long version = data.getLong(Long.BYTES);
+            this.headerBytes = version == 4 ? 144 : 128;
+            if (version == 4) {
+                this.actionBitCount = Math.toIntExact(data.getLong(128));
+                this.actionWordCount = Math.toIntExact(data.getLong(136));
+                if (actionBitCount <= 64 || actionWordCount != (actionBitCount + 63L) / 64L) {
+                    throw new IllegalArgumentException("invalid wide CSR action dimensions");
+                }
+            } else {
+                this.actionBitCount = -1;
+                this.actionWordCount = 1;
+            }
             this.sourceFairnessEnabledMask = version >= 3 ? offset(data, 15) : 0;
             // Header words 11-14 retain their v2 meaning.  The v3 fairness
             // section is carried through the formerly reserved word 15.
@@ -413,15 +454,36 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
             require(sourceFingerprints, (long) sourceCount * Long.BYTES);
             require(sourceIds, (long) sourceCount * Integer.BYTES);
             require(sourceStateLabels, (long) sourceCount * Long.BYTES);
-            require(sourceSelfActionMask, (long) sourceCount * Long.BYTES);
+            require(sourceSelfActionMask, (long) sourceCount * Long.BYTES * actionWordCount);
             require(sourceSelfLoopPresence, sourceCount);
             if (sourceFairnessEnabledMask != 0) {
                 require(sourceFairnessEnabledMask,
-                        (long) sourceCount * Long.BYTES);
+                        (long) sourceCount * Long.BYTES * actionWordCount);
             }
-            require(edgeOffsets, (long) (sourceCount + 1) * Integer.BYTES);
+            require(edgeOffsets, (sourceCount + 1L) * Integer.BYTES);
             require(targetIds, (long) edgeCount * Integer.BYTES);
-            require(actionLabels, (long) edgeCount * Long.BYTES);
+            require(actionLabels, (long) edgeCount * Long.BYTES * actionWordCount);
+            if (actionWordCount > 1) {
+                // v4 is a canonical, ordered packet. Reject overlapping sections,
+                // including zero-length ones, before reading any label words.
+                final int[] starts = {sourceFingerprints, sourceIds, sourceStateLabels,
+                        sourceSelfActionMask, sourceSelfLoopPresence, edgeOffsets, targetIds, actionLabels};
+                final long[] lengths = {(long) sourceCount * 8, (long) sourceCount * 4,
+                        (long) sourceCount * 8, (long) sourceCount * 8 * actionWordCount,
+                        sourceCount, (sourceCount + 1L) * 4, (long) edgeCount * 4,
+                        (long) edgeCount * 8 * actionWordCount};
+                long end = headerBytes;
+                for (int section = 0; section < starts.length; section++) {
+                    if ((starts[section] & 7) != 0 || starts[section] < end) {
+                        throw new IllegalArgumentException("overlapping or unaligned wide CSR section");
+                    }
+                    end = starts[section] + lengths[section];
+                }
+                if (sourceFairnessEnabledMask != 0
+                        && (sourceFairnessEnabledMask < end || (sourceFairnessEnabledMask & 7) != 0)) {
+                    throw new IllegalArgumentException("overlapping wide CSR fairness section");
+                }
+            }
             if (edgeOffset(0) != 0 || edgeOffset(sourceCount) != edgeCount) {
                 throw new IllegalArgumentException(
                         "invalid GPU CSR edge offsets");
@@ -435,7 +497,7 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
         }
 
         private void require(final int offset, final long length) {
-            if (offset < HEADER_WORDS * Long.BYTES || length < 0L
+            if (offset < headerBytes || length < 0L
                     || offset > data.capacity() - length) {
                 throw new IllegalArgumentException(
                         "GPU CSR section is outside its packet");
@@ -455,9 +517,11 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
             return data.getLong(sourceStateLabels + source * Long.BYTES);
         }
         long sourceSelfActionMask(final int source) {
+            requireSingleWord();
             return data.getLong(sourceSelfActionMask + source * Long.BYTES);
         }
         long sourceFairnessEnabledMask(final int source) {
+            requireSingleWord();
             return sourceFairnessEnabledMask == 0 ? 0L
                     : data.getLong(sourceFairnessEnabledMask
                             + source * Long.BYTES);
@@ -471,7 +535,24 @@ final class GpuOffHeapCsrGraph implements AutoCloseable {
         int targetId(final int edge) {
             return data.getInt(targetIds + edge * Integer.BYTES);
         }
+        long actionWord(final int edge, final int word) {
+            checkWord(word);
+            return data.getLong(Math.toIntExact(actionLabels
+                    + ((long) edge * actionWordCount + word) * Long.BYTES));
+        }
+        long sourceSelfActionWord(final int source, final int word) {
+            checkWord(word);
+            return data.getLong(Math.toIntExact(sourceSelfActionMask
+                    + ((long) source * actionWordCount + word) * Long.BYTES));
+        }
+        private void checkWord(final int word) {
+            if (word < 0 || word >= actionWordCount) throw new IndexOutOfBoundsException("CSR action word");
+        }
+        private void requireSingleWord() {
+            if (actionWordCount != 1) throw new IllegalStateException("wide CSR requires word-indexed action access");
+        }
         long actionLabels(final int edge) {
+            requireSingleWord();
             return data.getLong(actionLabels + edge * Long.BYTES);
         }
     }

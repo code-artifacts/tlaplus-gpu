@@ -33,6 +33,7 @@ import tlc2.value.impl.IntValue;
 import tlc2.value.impl.LazyValue;
 import tlc2.value.impl.MethodValue;
 import tlc2.value.impl.OpValue;
+import tlc2.value.impl.SetOfRcdsValue;
 import tlc2.value.impl.StringValue;
 import tlc2.value.impl.Value;
 import tlc2.value.impl.ValueEnumeration;
@@ -239,6 +240,23 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
                     new GpuSubstitution(substitution.getExpr(), context));
         }
         return result;
+    }
+
+    /** Translate compiler-only lexical thunks at a compile-time TLC eval boundary. */
+    static Context evaluationContext(final Context context) {
+        if (context == Context.Empty) return context;
+        final Context tail = evaluationContext(context.next());
+        final Object original = context.getValue();
+        final Object value;
+        if (original instanceof GpuSubstitution) {
+            final GpuSubstitution substitution = (GpuSubstitution) original;
+            value = new LazyValue(substitution.expression,
+                    evaluationContext(substitution.context), false,
+                    tlc2.tool.coverage.CostModel.DO_NOT_RECORD);
+        } else value = original;
+        if (tail == context.next() && value == original) return context;
+        return context.getName() == null ? Context.branch(tail)
+                : tail.cons(context.getName(), value);
     }
 
     private void compileExpr(final SemanticNode expr) {
@@ -528,6 +546,10 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
             }
             final OpDefNode opDef = resolved instanceof OpDefNode
                     ? (OpDefNode) resolved : (OpDefNode) op;
+            if (opDef.getInRecursive()) {
+                throw unsupported("recursive operator requires GPU call-frame support: "
+                        + opDef.getName() + " at " + opDef.getLocation());
+            }
             final OpDefNode lexicalDef = localOps.get(op);
             final Context opContext = tool.getOpContext(opDef, args, context, true);
             final GpuCheckedTlaIRCompiler nested = new GpuCheckedTlaIRCompiler(tool, opContext, vars, builder, locals,
@@ -558,6 +580,7 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
             compileCartesian(args);
             return;
         case OPCODE_fc:
+        case OPCODE_nrfs:
             compileFunctionConstructor(node);
             return;
         case OPCODE_sso:
@@ -1530,7 +1553,7 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
                 || hasRuntimeBinding(expr, context, true)) {
             throw unsupported("unsupported non-constant expression for first GPU IR compiler: " + expr);
         }
-        final IValue value = tool.eval(expr, context);
+        final IValue value = tool.eval(expr, evaluationContext(context));
         try {
             emitConstant(value);
         } catch (UnsupportedOperationException e) {
@@ -1540,7 +1563,11 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
     }
 
     private void emitConstant(final IValue value) {
-        builder.emit(GpuCheckedTlaIR.OP_LOAD_CONST, builder.addConstant(value));
+        // TLC keeps record products lazy.  Materialize this finite constant
+        // during compilation using the existing enumerated-set value ABI.
+        final IValue encoded = value instanceof SetOfRcdsValue
+                ? ((SetOfRcdsValue) value).toSetEnum() : value;
+        builder.emit(GpuCheckedTlaIR.OP_LOAD_CONST, builder.addConstant(encoded));
     }
 
     private int varIndex(final UniqueString name) {

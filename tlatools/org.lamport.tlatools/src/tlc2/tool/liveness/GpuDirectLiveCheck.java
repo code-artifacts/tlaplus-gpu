@@ -115,10 +115,14 @@ final class GpuDirectLiveCheck {
                 return unsupported("tableau, promises or labels exceed supported layout");
             }
         }
+        final boolean wide = graph.actionWordCount() > 1;
+        if (wide && (useGpuScc(true, true) || useGpuTrim(true, useGpuScc(true, true)))) {
+            return unsupported("multiword CSR currently supports CPU SCC/trim only; GPU placement was requested");
+        }
         long candidateVisits = 0L;
         int discharged = 0;
         int emptyTableaux = 0;
-        try (CycleFilter filter = new CycleFilter(view, budget)) {
+        try (CycleFilter filter = new CycleFilter(view, budget, wide)) {
             boolean gpuSemantic = filter.gpu != null && useGpuScc(
                     GpuCheckedSemanticRuntime.isActive(), GpuCheckedSemanticRuntime.isUnified());
             if (GpuCheckedSemanticRuntime.isActive() && !GpuCheckedSemanticRuntime.isUnified()
@@ -137,10 +141,17 @@ final class GpuDirectLiveCheck {
                 int errorModel = 0;
                 for (PossibleErrorModel pem : solution.getPems()) {
                     final int currentErrorModel = errorModel++;
-                    final long ea = mask(pem.EAAction, actionOffsets[checker]);
-                    final long aa = mask(pem.AEAction, actionOffsets[checker]);
+                    final GpuCsrActionMask wideEA = wide ? new GpuCsrActionMask(
+                            pem.EAAction, actionOffsets[checker], graph.actionWordCount()) : null;
+                    final GpuCsrActionMask wideAA = wide ? new GpuCsrActionMask(
+                            pem.AEAction, actionOffsets[checker], graph.actionWordCount()) : null;
+                    final long ea = wide ? 0L : mask(pem.EAAction, actionOffsets[checker]);
+                    final long aa = wide ? 0L : mask(pem.AEAction, actionOffsets[checker]);
                     final long as = mask(pem.AEState, stateOffsets[checker]);
-                    if (((ea | aa) & provenFalseActions) != 0L) {
+                    // The legacy optimization names predicates in the first word only.
+                    // High words are never inferred false from a wrapped bit index.
+                    if (((wide ? wideEA.words[0] | wideAA.words[0] : ea | aa)
+                            & provenFalseActions) != 0L) {
                         discharged++;
                         continue;
                     }
@@ -175,7 +186,8 @@ final class GpuDirectLiveCheck {
                             continue;
                         }
                     }
-                    final int[] candidates = filter.candidates(ea, aa, as);
+                    final int[] candidates = wide ? filter.candidates(wideEA, wideAA, as)
+                            : filter.candidates(ea, aa, as);
                     candidateVisits += candidates.length;
                     if (candidates.length == 0) continue;
                     final long slots = (long) candidates.length * tableau.width;
@@ -186,7 +198,7 @@ final class GpuDirectLiveCheck {
                         return unsupported("candidate product exceeds memory budget");
                     }
                     final Product product = new Product(view, tableau,
-                            candidates, ea, aa, as);
+                            candidates, ea, aa, as, wideEA, wideAA);
                     // An unreachable accepting SCC is harmless. Checking this
                     // superset first avoids a full prefix traversal on success.
                     if (!acceptingScc(product)) continue;
@@ -198,6 +210,7 @@ final class GpuDirectLiveCheck {
             System.out.println("GPU CSR direct liveness: vertices="
                     + view.vertexCount() + ", edges=" + view.edgeCount()
                     + ", branches=" + solutions.length
+                    + ", actionWords=" + graph.actionWordCount()
                     + ", emptyTableaux=" + emptyTableaux
                     + ", dischargedPEMs=" + discharged
                     + ", candidateVisits=" + candidateVisits
@@ -224,7 +237,7 @@ final class GpuDirectLiveCheck {
             final int[] actions, final int[] states, final int checker) {
         if (solution == null || solution.getPems() == null
                 || solution.getPromises().length > Long.SIZE
-                || actions[checker] < 0 || actions[checker + 1] > Long.SIZE
+                || actions[checker] < 0 || actions[checker + 1] < actions[checker]
                 || states[checker] < 0 || states[checker + 1] > Long.SIZE
                 || actions[checker + 1] - actions[checker]
                     != solution.getCheckAction().length
@@ -372,10 +385,12 @@ final class GpuDirectLiveCheck {
         final int[] candidates, candidateOf;
         final int size;
         final long ea, aa, as;
+        final GpuCsrActionMask wideEA, wideAA;
         long[] reachable;
 
         Product(final GpuOffHeapCsrGraph.DirectView view, final Tableau tableau,
-                final int[] candidates, final long ea, final long aa, final long as) {
+                final int[] candidates, final long ea, final long aa, final long as,
+                final GpuCsrActionMask wideEA, final GpuCsrActionMask wideAA) {
             this.view = view;
             this.tableau = tableau;
             this.candidates = candidates;
@@ -385,6 +400,8 @@ final class GpuDirectLiveCheck {
             this.ea = ea;
             this.aa = aa;
             this.as = as;
+            this.wideEA = wideEA;
+            this.wideAA = wideAA;
         }
 
         int base(final int slot) { return candidates[(slot - 1) / tableau.width]; }
@@ -407,7 +424,14 @@ final class GpuDirectLiveCheck {
                     : view.actionLabels(base, edge);
         }
         int successor(final int slot, final long ordinal) {
-            if (!matches(actions(slot, ordinal), ea)) return 0;
+            if (wideEA == null) {
+                if (!matches(actions(slot, ordinal), ea)) return 0;
+            } else {
+                final int base = base(slot);
+                final int edge = view.edgeFirst(base)
+                        + (int) (ordinal / tableau.next[q(slot)].length);
+                if (!wideEA.matches(view, base, edge, edge == view.edgeLimit(base))) return 0;
+            }
             final int base = base(slot), q = q(slot);
             final int edge = view.edgeFirst(base) + (int) (ordinal / tableau.next[q].length);
             final int target = edge == view.edgeLimit(base) ? base : target(view, base, edge);
@@ -427,6 +451,7 @@ final class GpuDirectLiveCheck {
         final int[] stack = new int[count], frames = new int[count];
         final long[] cursors = new long[count];
         final int[] members = new int[count], stamp = new int[count + 1];
+        final long[] wideActions = graph.wideAA == null ? null : new long[graph.wideAA.words.length];
         int top = 0, depth = 0, serial = 0, component = 0;
         for (int root = 1; root <= count; root++) {
             if (index[root] != 0 || !graph.enabled(root)) continue;
@@ -465,6 +490,7 @@ final class GpuDirectLiveCheck {
                 component++;
                 boolean cycle = size > 1;
                 long states = 0L, actions = 0L, promises = 0L;
+                if (wideActions != null) Arrays.fill(wideActions, 0L);
                 for (int i = 0; i < size; i++) {
                     final int source = members[i];
                     states |= graph.view.sourceStateLabels(graph.base(source));
@@ -473,12 +499,20 @@ final class GpuDirectLiveCheck {
                     for (long edge = 0; edge < limit; edge++) {
                         final int next = graph.successor(source, edge);
                         if (next != 0 && stamp[next] == component) {
-                            actions |= graph.actions(source, edge);
+                            if (wideActions == null) actions |= graph.actions(source, edge);
+                            else {
+                                final int base = graph.base(source);
+                                final int ordinary = graph.view.edgeFirst(base)
+                                        + (int) (edge / graph.tableau.next[graph.q(source)].length);
+                                graph.wideAA.accumulate(wideActions, graph.view, base,
+                                        ordinary, ordinary == graph.view.edgeLimit(base));
+                            }
                             if (next == source) cycle = true;
                         }
                     }
                 }
-                if (cycle && matches(states, graph.as) && matches(actions, graph.aa)
+                if (cycle && matches(states, graph.as) && (wideActions == null ? matches(actions, graph.aa)
+                        : graph.wideAA.coveredBy(wideActions))
                         && matches(promises, graph.tableau.allPromises)) return true;
             }
         }
@@ -496,12 +530,12 @@ final class GpuDirectLiveCheck {
         final GpuCsrCycleFilter gpu;
         int[] incomingOffsets, incomingSources, incomingEdges;
 
-        CycleFilter(final GpuOffHeapCsrGraph.DirectView view, final long budget) {
+        CycleFilter(final GpuOffHeapCsrGraph.DirectView view, final long budget, final boolean wide) {
             this.view = view;
             this.budget = budget;
             final boolean gpuScc = useGpuScc(GpuCheckedSemanticRuntime.isActive(),
                     GpuCheckedSemanticRuntime.isUnified());
-            gpu = gpuScc || useGpuTrim(GpuCheckedSemanticRuntime.isUnified(), gpuScc)
+            gpu = !wide && (gpuScc || useGpuTrim(GpuCheckedSemanticRuntime.isUnified(), gpuScc))
                     ? GpuCsrCycleFilter.open(view.vertexCount(), (int) view.edgeCount()) : null;
             if (gpu != null) {
                 try { upload(); } catch (RuntimeException | Error failure) {
@@ -621,6 +655,59 @@ final class GpuDirectLiveCheck {
                     final int predecessor = incomingSources[edge];
                     if (predecessor != source
                             && matches(view.actionLabels(predecessor, incomingEdges[edge]), ea)
+                            && --out[predecessor] == 0 && active[predecessor] && !protect[predecessor]) {
+                        active[predecessor] = false;
+                        queue[tail++] = predecessor;
+                    }
+                }
+            }
+            final int[] candidates = new int[n - tail];
+            int next = 0;
+            for (int vertex = 1; vertex <= n; vertex++) {
+                if (active[vertex]) candidates[next++] = vertex;
+            }
+            return candidates;
+        }
+
+        int[] candidates(final GpuCsrActionMask ea, final GpuCsrActionMask aa, final long as) {
+            final GpuCsrActionMask protectMask = new GpuCsrActionMask(ea, aa);
+            reverse();
+            final int n = view.vertexCount();
+            final int[] in = new int[n + 1], out = new int[n + 1], queue = new int[n];
+            final boolean[] active = new boolean[n + 1], protect = new boolean[n + 1];
+            Arrays.fill(active, true);
+            for (int source = 1; source <= n; source++) {
+                protect[source] = view.hasSelfLoop(source)
+                        && protectMask.matches(view, source, 0, true)
+                        && matches(view.sourceStateLabels(source), as);
+                for (int edge = view.edgeFirst(source); edge < view.edgeLimit(source); edge++) {
+                    final int target = target(view, source, edge);
+                    if (source == target || !ea.matches(view, source, edge, false)) continue;
+                    out[source]++;
+                    in[target]++;
+                }
+            }
+            int head = 0, tail = 0;
+            for (int vertex = 1; vertex <= n; vertex++) {
+                if (!protect[vertex] && (in[vertex] == 0 || out[vertex] == 0)) {
+                    active[vertex] = false;
+                    queue[tail++] = vertex;
+                }
+            }
+            while (head < tail) {
+                final int source = queue[head++];
+                for (int edge = view.edgeFirst(source); edge < view.edgeLimit(source); edge++) {
+                    final int target = target(view, source, edge);
+                    if (source != target && ea.matches(view, source, edge, false)
+                            && --in[target] == 0 && active[target] && !protect[target]) {
+                        active[target] = false;
+                        queue[tail++] = target;
+                    }
+                }
+                for (int edge = incomingOffsets[source]; edge < incomingOffsets[source + 1]; edge++) {
+                    final int predecessor = incomingSources[edge];
+                    if (predecessor != source
+                            && ea.matches(view, predecessor, incomingEdges[edge], false)
                             && --out[predecessor] == 0 && active[predecessor] && !protect[predecessor]) {
                         active[predecessor] = false;
                         queue[tail++] = predecessor;

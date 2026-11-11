@@ -53,6 +53,8 @@ public final class GpuCheckedTlaSuccessorIR {
     private final int[] livenessCheckerStateOffsets;
     private final long[][] livenessTableauNodeMasks;
     private final boolean compactLiveness;
+    private final GpuCheckedView view;
+    private final int viewExpression;
 
     GpuCheckedTlaSuccessorIR(final long[] branchTable, final long[] opTable, final long[] exprProgram,
             final long[] exprStarts, final long[] exprLens, final long[] constantHeap,
@@ -67,7 +69,8 @@ public final class GpuCheckedTlaSuccessorIR {
             final int[] livenessStateLabelOperands,
             final int[] livenessCheckerStateOffsets,
             final long[][] livenessTableauNodeMasks,
-            final boolean compactLiveness) {
+            final boolean compactLiveness, final GpuCheckedView view,
+            final int viewExpression) {
         this.branchTable = branchTable;
         this.opTable = opTable;
         this.exprProgram = exprProgram;
@@ -88,7 +91,12 @@ public final class GpuCheckedTlaSuccessorIR {
         this.livenessCheckerStateOffsets = livenessCheckerStateOffsets;
         this.livenessTableauNodeMasks = clone2d(livenessTableauNodeMasks);
         this.compactLiveness = compactLiveness;
+        this.view = view;
+        this.viewExpression = viewExpression;
     }
+
+    GpuCheckedView view() { return view; }
+    int viewExpression() { return viewExpression; }
 
     public long[] branchTable() {
         return branchTable;
@@ -310,6 +318,8 @@ public final class GpuCheckedTlaSuccessorIR {
         private final GpuCheckedTlaIR.LocalSlots locals;
         private int rootRelation = -1;
         private int invariantExprFirst = -1;
+        private GpuCheckedView view;
+        private int viewExpression = -1;
         private int actionPropertyExprFirst = -1;
         private final int maxRelationPaths = Math.max(1,
                 Integer.getInteger("tlc.gpu.generic.relation.program.max.paths", 65536));
@@ -432,6 +442,13 @@ public final class GpuCheckedTlaSuccessorIR {
             return exprStarts.size() - 1;
         }
 
+        void setView(final GpuCheckedView prepared) {
+            view = prepared;
+            if (view != null && view.mode == GpuCheckedView.EXPRESSION) {
+                viewExpression = addExpr(view.expression);
+            }
+        }
+
         void addInvariant(final GpuCheckedTlaIR ir, final int ordinal) {
             final int expr = addExpr(ir);
             if (invariantExprFirst < 0) invariantExprFirst = expr;
@@ -544,7 +561,7 @@ public final class GpuCheckedTlaSuccessorIR {
                         toIntArray(livenessStateLabelKinds),
                         toIntArray(livenessStateLabelOperands),
                         livenessCheckerStateOffsets.clone(),
-                        clone2d(livenessTableauNodeMasks), compactLiveness);
+                        clone2d(livenessTableauNodeMasks), compactLiveness, view, viewExpression);
             }
 
             final ArrayList<Long> packed = new ArrayList<Long>();
@@ -572,7 +589,7 @@ public final class GpuCheckedTlaSuccessorIR {
                     toIntArray(livenessStateLabelKinds),
                     toIntArray(livenessStateLabelOperands),
                     livenessCheckerStateOffsets.clone(),
-                    clone2d(livenessTableauNodeMasks), compactLiveness);
+                    clone2d(livenessTableauNodeMasks), compactLiveness, view, viewExpression);
         }
 
         private long[] legacyRootBranches() {

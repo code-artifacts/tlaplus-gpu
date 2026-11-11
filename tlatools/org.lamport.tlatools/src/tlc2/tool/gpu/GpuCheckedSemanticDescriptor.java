@@ -91,7 +91,12 @@ final class GpuCheckedSemanticDescriptor {
                 return disabled(true, "profile is not checked-auto");
             }
             if (plan.requirements().contains(Requirement.VIEW)) {
-                return disabled(true, "VIEW fingerprinting is not GPU-exact");
+                if (!unified || ir.view() == null) {
+                    return disabled(true, "VIEW requires a compiled unified GPU identity expression");
+                }
+                final String viewFailure = CheckedValueEncoder.exactSemanticHeapFailure(
+                        ir.view().expression.constantHeap());
+                if (viewFailure != null) return disabled(true, "VIEW constants contain " + viewFailure);
             }
             if (!unified && ir.hostActionPropertyOrdinals().length != 0) {
                 return disabled(true, "an action property still requires host evaluation");
