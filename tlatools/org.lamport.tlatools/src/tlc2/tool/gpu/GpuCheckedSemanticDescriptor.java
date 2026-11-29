@@ -42,6 +42,7 @@ final class GpuCheckedSemanticDescriptor {
     private final int noValModelIndex;
     private int[] hostInvariantOrdinals = new int[0];
     private boolean unified;
+    private GpuCheckedIdentity identity = GpuCheckedIdentity.FP64_DIGEST;
     private boolean gpuLivenessLabels;
     private int[] gpuActionPropertyOrdinals = new int[0];
     private int[] hostActionPropertyOrdinals = new int[0];
@@ -180,6 +181,7 @@ final class GpuCheckedSemanticDescriptor {
                             invariants.opsVariable,
                             invariants.noValModelIndex);
             descriptor.unified = unified;
+            descriptor.identity = plan.identity();
             descriptor.gpuLivenessLabels = gpuLabels;
             if (unified) {
                 descriptor.hostInvariantOrdinals = hostInvariantOrdinals(
@@ -357,7 +359,7 @@ final class GpuCheckedSemanticDescriptor {
                                     + ", gpuActionProperties=" + Arrays.toString(gpuActionPropertyOrdinals)
                                     + ", hostActionProperties=" + Arrays.toString(hostActionPropertyOrdinals)
                                     + ", liveLabels=" + (gpuLivenessLabels ? "gpu" : "cpu")
-                                    + ", identity=GPU-canonical-visited"
+                                    + ", identity=GPU-semantic-visited, identityMode=" + identity.option
                                     + ", snapshotIsolation="
                                     + (snapshotInvariantOrdinal >= 0)
                             : (GpuCheckedExecutionPlan.isUnifiedRequested()
@@ -368,6 +370,7 @@ final class GpuCheckedSemanticDescriptor {
     boolean requested() { return requested; }
     boolean enabled() { return enabled; }
     boolean unified() { return unified; }
+    GpuCheckedIdentity identity() { return identity; }
     boolean gpuLivenessLabels() { return gpuLivenessLabels; }
     int[] hostInvariantOrdinals() { return hostInvariantOrdinals.clone(); }
     String fallbackReason() { return fallbackReason; }

@@ -118,6 +118,24 @@ public final class GpuCheckedTlaSuccessorIR {
         return exprLens;
     }
 
+    long[] semanticDeviceExprLens() {
+        final long[] lengths = exprLens.clone();
+        // The low word is the original length, including for older JNI callers.
+        for (int i = 0; i < lengths.length; i++) {
+            final int start = (int) exprStarts[i], length = (int) lengths[i];
+            if (!GpuCheckedTlaIR.requiresCallInterpreter(exprProgram, start, length)) {
+                lengths[i] |= 1L << 32; // GPU_TLA_EXPR_PLAIN
+                if (GpuCheckedTlaIR.canReuseAcrossChoices(exprProgram, start, length)) {
+                    lengths[i] |= 1L << 40; // GPU_TLA_EXPR_REUSE
+                }
+            } else {
+                final int prefix = GpuCheckedTlaIR.callLocalPrefix(exprProgram, start, length);
+                lengths[i] |= (long) (prefix + 1) << 33; // Zero means copy all for bare lengths.
+            }
+        }
+        return lengths;
+    }
+
     public long[] constantHeap() {
         return constantHeap;
     }

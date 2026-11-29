@@ -65,15 +65,41 @@ public final class GpuCheckedExecutionPlan {
 
     private final Profile profile;
     private final EnumSet<Requirement> requirements;
+    private final GpuCheckedIdentity identity;
+    private final String fingerprintTraversal;
 
     private GpuCheckedExecutionPlan(final Profile profile, final EnumSet<Requirement> requirements) {
         this.profile = profile;
         this.requirements = requirements.clone();
+        this.identity = GpuCheckedIdentity.configured();
+        this.identity.validate(profile, this.requirements);
+        this.fingerprintTraversal = configuredTraversal(profile, identity);
+    }
+
+    GpuCheckedIdentity identity() { return identity; }
+
+    boolean usesFingerprintPresort() { return "presort".equals(fingerprintTraversal); }
+
+    private static String configuredTraversal(final Profile profile, final GpuCheckedIdentity identity) {
+        final String mode = System.getProperty("tlc.gpu.checked.fingerprint.traversal", "cursor").trim();
+        if (!"cursor".equals(mode) && !"presort".equals(mode)) {
+            throw new IllegalArgumentException("unknown GPU fingerprint traversal: " + mode);
+        }
+        final String backend = System.getProperty(SEMANTIC_BACKEND_PROPERTY, "unified").trim();
+        if ("presort".equals(mode) && (profile != Profile.CHECKED_AUTO || identity == GpuCheckedIdentity.LEGACY64
+                || !("unified".equalsIgnoreCase(backend) || "gpu".equalsIgnoreCase(backend)))) {
+            throw new IllegalArgumentException("GPU fingerprint presort requires checked-auto GPU semantics and fp64-digest or normalized64");
+        }
+        return mode;
     }
 
     public static Profile configuredProfile() {
-        return Profile.parse(System.getProperty(PROFILE_PROPERTY,
+        final GpuCheckedIdentity identity = GpuCheckedIdentity.configured();
+        final Profile profile = Profile.parse(System.getProperty(PROFILE_PROPERTY,
                 Profile.LEGACY_FAST.toString()));
+        identity.validate(profile, EnumSet.noneOf(Requirement.class));
+        configuredTraversal(profile, identity);
+        return profile;
     }
 
     public static boolean isCheckedAutoRequested() {

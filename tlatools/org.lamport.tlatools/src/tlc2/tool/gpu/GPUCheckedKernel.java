@@ -2,8 +2,24 @@ package tlc2.tool.gpu;
 
 /** JNI surface for GPU semantics; symbols and kernels retain their existing implementation. */
 final class GPUCheckedKernel {
+    static native int semanticVisitedLayoutVersion();
+    /** Version 1: layout 1 = key/digest/ID, layout 2 = normalized64 key/ID. */
+    static native void semanticIdentityPrepare(int version, int mode, int layout);
+    static native void semanticTraversalPrepare(int wordsPerLane, boolean trace);
+    /** Mode, lane slots, words per lane, allocated bytes, cursor hits, presort hits. */
+    static native long[] semanticTraversalStats();
+    /** Versioned allocation query; does not reinterpret the historical four fields. */
+    static native long[] semanticVisitedLayout(int version);
+    static native void semanticIdentityConfigure(int mode);
+    static native long[] semanticValidationIdentityConfig();
+    /** Active identity pair using production dispatch, with either root width. */
+    static native long[] semanticValidationIdentity(long[] heap, long[] roots,
+            int variableCount, boolean roots32);
     static {
         System.loadLibrary("tlc_gpu_checked_semantic");
+        if (semanticVisitedLayoutVersion() != 1) {
+            throw new UnsatisfiedLinkError("incompatible checked GPU visited layout ABI (version 1 required)");
+        }
     }
 
     private GPUCheckedKernel() {

@@ -145,7 +145,7 @@ public class GpuCheckedViewTest {
         }
     }
 
-    @Test public void rejectsRecursiveNextWithCapabilityDiagnostic() throws Exception {
+    @Test public void compilesRecursiveNextUsingCallFrames() throws Exception {
         final String dir = ToolIO.getUserDir();
         try {
             final Path directory = AbstractGpuCheckedSimpleModelTest.findRepositoryRoot().resolve("gpu_generic_tests");
@@ -154,13 +154,14 @@ public class GpuCheckedViewTest {
                     new SimpleFilenameToStream(new String[] {directory.toString()}), Tool.Mode.MC);
             final Action recursive = new Action(tool.getSpecProcessor().getRootModule()
                     .getOpDef("RecursiveNext").getBody(), Context.Empty);
-            try {
-                GpuCheckedTlaSuccessorCompiler.compileActions(tool, tool.getInitStates().first(),
-                        new Action[] {recursive});
-                fail("recursive GPU calls require an explicit capability error");
-            } catch (UnsupportedOperationException expected) {
-                assertTrue(expected.getMessage().contains("recursive operator requires GPU call-frame support"));
+            final GpuCheckedTlaSuccessorIR ir = GpuCheckedTlaSuccessorCompiler.compileActions(
+                    tool, tool.getInitStates().first(), new Action[] {recursive});
+            boolean calls = false;
+            for (int pc = 0; pc < ir.exprProgram().length; pc += 2) {
+                calls |= ir.exprProgram()[pc] == GpuCheckedTlaIR.OP_CALL
+                        || ir.exprProgram()[pc] == GpuCheckedTlaIR.OP_TAILCALL;
             }
+            assertTrue("recursive value Next must retain an executable call", calls);
         } finally { ToolIO.setUserDir(dir); }
     }
 

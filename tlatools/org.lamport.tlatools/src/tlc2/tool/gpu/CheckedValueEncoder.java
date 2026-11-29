@@ -41,7 +41,9 @@ public final class CheckedValueEncoder {
     public static final int FCN_DOMAIN_EXPLICIT = 0;
     public static final int FCN_DOMAIN_INTERVAL = 1;
 
-    private static final Map<Long, String> SEMANTIC_STRINGS = new ConcurrentHashMap<Long, String>();
+    // Store the canonical token once during registration. GPU-produced records
+    // reuse it while decoding; decoded values themselves remain state-local.
+    private static final Map<Long, UniqueString> SEMANTIC_STRINGS = new ConcurrentHashMap<Long, UniqueString>();
     private static final Map<OpaqueKey, IValue> OPAQUE_VALUES = new ConcurrentHashMap<OpaqueKey, IValue>();
     private static final List<TLCState> LEVEL_PROTOTYPES = new ArrayList<TLCState>();
     private static TLCState levelPrototypeEmpty;
@@ -527,16 +529,15 @@ public final class CheckedValueEncoder {
         int chars = 0;
         for (int i = 0; i < ids.size(); i++) {
             tableIds[i] = ids.get(i).longValue();
-            tokens[i] = UniqueString.uniqueStringOf(
-                    SEMANTIC_STRINGS.get(ids.get(i))).getTok();
+            tokens[i] = SEMANTIC_STRINGS.get(ids.get(i)).getTok();
             offsets[i] = chars;
-            chars += SEMANTIC_STRINGS.get(ids.get(i)).length();
+            chars += SEMANTIC_STRINGS.get(ids.get(i)).toString().length();
         }
         offsets[ids.size()] = chars;
         final char[] values = new char[chars];
         int cursor = 0;
         for (Long id : ids) {
-            final String value = SEMANTIC_STRINGS.get(id);
+            final String value = SEMANTIC_STRINGS.get(id).toString();
             value.getChars(0, value.length(), values, cursor);
             cursor += value.length();
         }
@@ -585,8 +586,12 @@ public final class CheckedValueEncoder {
 
     private static long registerString(final String value) {
         final long id = stableStringId(value);
-        final String previous = SEMANTIC_STRINGS.putIfAbsent(Long.valueOf(id), value);
-        if (previous != null && !previous.equals(value)) {
+        final Long key = Long.valueOf(id);
+        UniqueString previous = SEMANTIC_STRINGS.get(key);
+        if (previous == null) {
+            previous = SEMANTIC_STRINGS.putIfAbsent(key, UniqueString.uniqueStringOf(value));
+        }
+        if (previous != null && !previous.toString().equals(value)) {
             throw new IllegalStateException("semantic string id collision between \""
                     + previous + "\" and \"" + value + "\"");
         }
@@ -657,8 +662,8 @@ public final class CheckedValueEncoder {
                 break;
             }
             case TAG_STRING: {
-                final String string = SEMANTIC_STRINGS.get(Long.valueOf(heap[start + 1]));
-                if (string == null || (stableStringId(string) & 0xffffffffL) != auxOf(h)) {
+                final UniqueString string = SEMANTIC_STRINGS.get(Long.valueOf(heap[start + 1]));
+                if (string == null || (stableStringId(string.toString()) & 0xffffffffL) != auxOf(h)) {
                     throw new IllegalStateException("unknown string id in semantic heap: "
                             + Long.toUnsignedString(heap[start + 1]));
                 }
@@ -706,12 +711,12 @@ public final class CheckedValueEncoder {
                 final Value[] values = new Value[arity];
                 for (int i = 0; i < arity; i++) {
                     final long id = heap[start + 1 + i];
-                    final String name = SEMANTIC_STRINGS.get(Long.valueOf(id));
+                    final UniqueString name = SEMANTIC_STRINGS.get(Long.valueOf(id));
                     if (name == null) {
                         throw new IllegalStateException("unknown record-field id in semantic heap: "
                                 + Long.toUnsignedString(id));
                     }
-                    names[i] = UniqueString.uniqueStringOf(name);
+                    names[i] = name;
                     values[i] = decodeValue(heap[start + 1 + arity + i]);
                 }
                 value = new RecordValue(names, values, false);

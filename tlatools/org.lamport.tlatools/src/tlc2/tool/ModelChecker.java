@@ -707,7 +707,8 @@ public class ModelChecker extends AbstractChecker
 		// only milliseconds here when called twice.
 		final boolean createCheckPoint = TLCGlobals.doCheckPoint();
 		final ExprNode periodic = tool.getSpecProcessor().getPeriodic();
-		if ((!this.checkLiveness || runtimeRatio > TLCGlobals.livenessRatio || !liveCheck.doLiveCheck()) && !forceLiveCheck && !createCheckPoint && periodic == null) {
+		if ((!this.checkLiveness || !TLCGlobals.doLiveness() || runtimeRatio > TLCGlobals.livenessRatio
+				|| !liveCheck.doLiveCheck()) && !forceLiveCheck && !createCheckPoint && periodic == null) {
 			updateRuntimeRatio(0L);
 			
 			// Do not suspend the state queue if neither check-pointing nor
@@ -716,7 +717,8 @@ public class ModelChecker extends AbstractChecker
 			return EC.NO_ERROR;
 		}
    	
-        if (this.theStateQueue.suspendAll())
+        // GPU exploration reaches this point between layers without any CPU workers.
+        if (TLCGlobals.useGPU || this.theStateQueue.suspendAll())
         {
             // Run liveness checking, if needed:
 			// The ratio set in TLCGlobals defines an upper bound for the
@@ -742,7 +744,7 @@ public class ModelChecker extends AbstractChecker
             if (createCheckPoint) {
             	// Checkpoint:
             	checkpoint();
-            } else {
+            } else if (!TLCGlobals.useGPU) {
 				// Just resume worker threads when checkpointing is skipped
             	this.theStateQueue.resumeAll();
             }

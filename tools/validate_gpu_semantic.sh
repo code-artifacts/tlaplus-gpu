@@ -5,7 +5,7 @@ set -euo pipefail
 semantic_repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 semantic_mode=${1:-all}
 semantic_output=${2:-/tmp/tlc_semantic_compare_$(date +%Y%m%d_%H%M%S)}
-semantic_java=${TLC_JAVA:-/usr/local/jdk/jdk-12/bin/java}
+semantic_java=${TLC_JAVA:-${JAVA_HOME:+$JAVA_HOME/bin/}java}
 semantic_config=${TLC_CONFIG:-$semantic_repo/experiment/simple/KVStore/MCKVsnap.cfg}
 semantic_model=${TLC_MODEL:-$semantic_repo/experiment/simple/KVStore/MCKVsnap.tla}
 
@@ -64,12 +64,14 @@ for semantic_run in "${semantic_modes[@]}"; do
         -config "$semantic_config" -modelcheck "$semantic_model")
     printf '%q ' "${semantic_command[@]}" > "$semantic_directory/command.txt"
     printf '\n' >> "$semantic_directory/command.txt"
-    sha256sum "$semantic_repo/tlatools/org.lamport.tlatools/dist/tla2tools.jar" \
-        "$semantic_repo/libtlc_gpu.so" "$semantic_repo/libtlc_gpu_checked_host.so" \
-        "$semantic_repo/libtlc_gpu_checked_semantic.so" \
-        "$semantic_config" "$semantic_model" > "$semantic_directory/artifacts.sha256"
-    CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1} \
-    LD_LIBRARY_PATH="/usr/local/cuda-12.4/lib64:$semantic_repo:${LD_LIBRARY_PATH:-}" \
+    semantic_artifacts=("$semantic_repo/tlatools/org.lamport.tlatools/dist/tla2tools.jar"
+        "$semantic_config" "$semantic_model")
+    case "$semantic_run" in
+        host) semantic_artifacts+=("$semantic_repo/libtlc_gpu_checked_host.so") ;;
+        gpu|unified) semantic_artifacts+=("$semantic_repo/libtlc_gpu_checked_semantic.so") ;;
+    esac
+    sha256sum "${semantic_artifacts[@]}" > "$semantic_directory/artifacts.sha256"
+    LD_LIBRARY_PATH="$semantic_repo${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "${semantic_command[@]}" 2>&1 | tee "$semantic_directory/run.log"
 done
 

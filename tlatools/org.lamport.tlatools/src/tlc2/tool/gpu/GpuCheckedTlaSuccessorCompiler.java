@@ -42,6 +42,8 @@ import tlc2.value.impl.ValueEnumeration;
 import util.UniqueString;
 
 public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
+    private final GpuCheckedRecursiveAnalysis recursiveAnalysis = new GpuCheckedRecursiveAnalysis();
+
     private static final String ACTION_DOMAIN_PREFIX = System.getProperty(
             "tlc.gpu.generic.action.domain.prefix", "GPU_DOMAIN_");
     private final ITool tool;
@@ -516,6 +518,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                     final SymbolNode op = appl.getOperator();
                     if (op.getKind() == ASTConstants.UserDefinedOpKind
                             && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
+                        if (((OpDefNode) op).getInRecursive()) break;
                         final OpDefNode def = nonRecursive((OpDefNode) op);
                         lexicalContext = compiler.tool.getOpContext(def,
                                 appl.getArgs(), lexicalContext, true);
@@ -615,7 +618,11 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             final ExprOrOpArgNode[] args = appl.getArgs();
             if (op.getKind() == ASTConstants.UserDefinedOpKind
                     && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
-                final OpDefNode def = nonRecursive((OpDefNode) op);
+                if (((OpDefNode) op).getInRecursive()) {
+                if (((OpDefNode) op).getLevel() > 1) throw unsupported("recursive action relation is not supported: " + ((OpDefNode) op).getName());
+                return compileBasicRelation(expandPredicate(node, lexicalContext, singletonPlan(new BranchPlan())));
+            }
+            final OpDefNode def = nonRecursive((OpDefNode) op);
                 return compileRelation(def.getBody(), tool.getOpContext(def, args, lexicalContext, true));
             }
             final int opcode = BuiltInOPs.getOpCode(op.getName());
@@ -729,6 +736,10 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         if (op.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
+            if (((OpDefNode) op).getInRecursive()) {
+                if (((OpDefNode) op).getLevel() > 1) throw unsupported("recursive action relation is not supported: " + ((OpDefNode) op).getName());
+                return appendAtom(input, node, lexicalContext);
+            }
             final OpDefNode def = nonRecursive((OpDefNode) op);
             return expandPredicate(def.getBody(), tool.getOpContext(def, args, lexicalContext, true), input);
         }
@@ -913,6 +924,7 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         final SymbolNode operator = appl.getOperator();
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
+            if (((OpDefNode) operator).getInRecursive()) return recursiveAnalysis.of(((OpDefNode) operator)).composition;
             final OpDefNode def = nonRecursive((OpDefNode) operator);
             return containsComposition(def.getBody(),
                     tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
@@ -968,6 +980,14 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
+            if (((OpDefNode) operator).getInRecursive()) {
+                final GpuCheckedRecursiveAnalysis.Summary summary = recursiveAnalysis.of(((OpDefNode) operator));
+                for (SemanticNode dependency : GpuCheckedRecursiveAnalysis.dependencies(((OpDefNode) operator), appl.getArgs(), summary, false))
+                    if (dependsOnDynamicBinding(dependency, lexicalContext, bindings)) return true;
+                for (SemanticNode dependency : GpuCheckedRecursiveAnalysis.dependencies(((OpDefNode) operator), appl.getArgs(), summary, true))
+                    if (dependsOnDynamicBinding(dependency, lexicalContext, bindings)) return true;
+                return false;
+            }
             final OpDefNode def = nonRecursive((OpDefNode) operator);
             return dependsOnDynamicBinding(def.getBody(),
                     tool.getOpContext(def, appl.getArgs(), lexicalContext, true), bindings);
@@ -1018,7 +1038,14 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                 return dynamicDomain(substitution.expression, substitution.context);
             }
             if (bound instanceof OpDefNode) {
-                final OpDefNode def = nonRecursive((OpDefNode) bound);
+                if (((OpDefNode) bound).getInRecursive()) {
+                final GpuCheckedRecursiveAnalysis.Summary summary = recursiveAnalysis.of(((OpDefNode) bound));
+                if (!summary.primed.isEmpty()) return true;
+                for (SemanticNode dependency : GpuCheckedRecursiveAnalysis.dependencies(((OpDefNode) bound), appl.getArgs(), summary, false))
+                    if (dynamicDomain(dependency, lexicalContext)) return true;
+                return false;
+            }
+            final OpDefNode def = nonRecursive((OpDefNode) bound);
                 return dynamicDomain(def.getBody(),
                         tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
             }
@@ -1035,6 +1062,13 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
                 final GpuCheckedTlaIRCompiler.GpuSubstitution substitution =
                         (GpuCheckedTlaIRCompiler.GpuSubstitution) bound;
                 return dynamicDomain(substitution.expression, substitution.context);
+            }
+            if (((OpDefNode) op).getInRecursive()) {
+                final GpuCheckedRecursiveAnalysis.Summary summary = recursiveAnalysis.of(((OpDefNode) op));
+                if (!summary.primed.isEmpty()) return true;
+                for (SemanticNode dependency : GpuCheckedRecursiveAnalysis.dependencies(((OpDefNode) op), appl.getArgs(), summary, false))
+                    if (dynamicDomain(dependency, lexicalContext)) return true;
+                return false;
             }
             final OpDefNode def = nonRecursive((OpDefNode) op);
             return dynamicDomain(def.getBody(), tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
@@ -1247,11 +1281,17 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         if (node.getKind() != ASTConstants.OpApplKind) return;
         final OpApplNode appl = (OpApplNode) node;
         final SymbolNode operator = appl.getOperator();
-        if (operator.getKind() == ASTConstants.FormalParamKind) {
+        {
             final Object bound = lexicalContext.lookup(operator);
             if (bound instanceof LazyValue) {
                 final LazyValue lazy = (LazyValue) bound;
                 collectNextStateDependencies(lazy.expr, lazy.con, dependencies);
+                return;
+            }
+            if (bound instanceof GpuCheckedTlaIRCompiler.GpuSubstitution) {
+                final GpuCheckedTlaIRCompiler.GpuSubstitution substitution =
+                        (GpuCheckedTlaIRCompiler.GpuSubstitution) bound;
+                collectNextStateDependencies(substitution.expression, substitution.context, dependencies);
                 return;
             }
         }
@@ -1265,6 +1305,13 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         if (operator.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(operator)) {
+            if (((OpDefNode) operator).getInRecursive()) {
+                final GpuCheckedRecursiveAnalysis.Summary summary = recursiveAnalysis.of(((OpDefNode) operator));
+                for (SemanticNode dependency : GpuCheckedRecursiveAnalysis.dependencies(((OpDefNode) operator), appl.getArgs(), summary, false))
+                    collectNextStateDependencies(dependency, lexicalContext, dependencies);
+                if (!summary.primed.isEmpty()) throw unsupported("primed recursive formals require dependency substitution support");
+                return;
+            }
             final OpDefNode def = nonRecursive((OpDefNode) operator);
             collectNextStateDependencies(def.getBody(),
                     tool.getOpContext(def, appl.getArgs(), lexicalContext, true), dependencies);
@@ -1272,6 +1319,10 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         for (ExprOrOpArgNode arg : appl.getArgs()) {
             collectNextStateDependencies(arg, lexicalContext, dependencies);
+        }
+        if (appl.getBdedQuantBounds() != null) {
+            for (SemanticNode bound : appl.getBdedQuantBounds())
+                collectNextStateDependencies(bound, lexicalContext, dependencies);
         }
     }
 
@@ -1410,18 +1461,45 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
             return requiresNextState(substitution.getBody(),
                     GpuCheckedTlaIRCompiler.withSubstitutions(lexicalContext, substitution.getSubsts()));
         }
+        if (node != null && node.getKind() == ASTConstants.LetInKind) {
+            return requiresNextState(((LetInNode) node).getBody(), lexicalContext);
+        }
         if (node == null || node.getKind() != ASTConstants.OpApplKind) return false;
         final OpApplNode appl = (OpApplNode) node;
         final SymbolNode op = appl.getOperator();
+        // TLC binds expression actuals lazily in their caller's lexical context.
+        // A formal's zero-argument syntax does not imply a state-level value:
+        // its actual may read a primed variable and must remain a post-filter.
+        final Object bound = lexicalContext.lookup(op);
+        if (bound instanceof LazyValue) {
+            final LazyValue lazy = (LazyValue) bound;
+            return requiresNextState(lazy.expr, lazy.con);
+        }
+        if (bound instanceof GpuCheckedTlaIRCompiler.GpuSubstitution) {
+            final GpuCheckedTlaIRCompiler.GpuSubstitution substitution =
+                    (GpuCheckedTlaIRCompiler.GpuSubstitution) bound;
+            return requiresNextState(substitution.expression, substitution.context);
+        }
         final int opcode = BuiltInOPs.getOpCode(op.getName());
         if (opcode == OPCODE_prime || opcode == OPCODE_unchanged) return true;
         if (op.getKind() == ASTConstants.UserDefinedOpKind
                 && !GpuCheckedTlaIRCompiler.isDirectOperator(op)) {
+            if (((OpDefNode) op).getInRecursive()) {
+                final GpuCheckedRecursiveAnalysis.Summary summary = recursiveAnalysis.of(((OpDefNode) op));
+                if (!summary.primed.isEmpty()) return true;
+                for (SemanticNode dependency : GpuCheckedRecursiveAnalysis.dependencies(((OpDefNode) op), appl.getArgs(), summary, false))
+                    if (requiresNextState(dependency, lexicalContext)) return true;
+                return false;
+            }
             final OpDefNode def = nonRecursive((OpDefNode) op);
             return requiresNextState(def.getBody(), tool.getOpContext(def, appl.getArgs(), lexicalContext, true));
         }
         for (ExprOrOpArgNode arg : appl.getArgs()) {
             if (requiresNextState(arg, lexicalContext)) return true;
+        }
+        if (appl.getBdedQuantBounds() != null) {
+            for (SemanticNode domain : appl.getBdedQuantBounds())
+                if (requiresNextState(domain, lexicalContext)) return true;
         }
         return false;
     }

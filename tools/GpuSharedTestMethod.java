@@ -11,5 +11,8 @@ public final class GpuSharedTestMethod {
                 result.getRunCount(), result.getFailureCount(), result.getIgnoreCount());
         if (!result.wasSuccessful() || result.getRunCount() != 1 || result.getIgnoreCount() != 0)
             System.exit(1);
+        // Standalone test JVMs must also exit after successful liveness tests:
+        // TLC's shared executor can otherwise retain idle worker threads.
+        System.exit(0);
     }
 }

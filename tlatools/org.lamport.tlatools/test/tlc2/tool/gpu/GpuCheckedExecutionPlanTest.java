@@ -16,18 +16,27 @@ import tlc2.tool.gpu.GpuCheckedExecutionPlan.Requirement;
 public class GpuCheckedExecutionPlanTest {
     private String previousProfile;
     private String previousSemanticBackend;
+    private String previousTraversal;
+    private String previousIdentity;
+    private static final String TRAVERSAL_PROPERTY = "tlc.gpu.checked.fingerprint.traversal";
 
     @Before
     public void rememberProfile() {
         previousProfile = System.getProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY);
         previousSemanticBackend = System.getProperty(
                 GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY);
+        previousTraversal = System.getProperty(TRAVERSAL_PROPERTY);
+        previousIdentity = System.getProperty(GpuCheckedIdentity.PROPERTY);
         System.clearProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY);
         System.clearProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY);
+        System.clearProperty(TRAVERSAL_PROPERTY);
+        System.clearProperty(GpuCheckedIdentity.PROPERTY);
     }
 
     @After
     public void restoreProfile() {
+        restoreProperty(TRAVERSAL_PROPERTY, previousTraversal);
+        restoreProperty(GpuCheckedIdentity.PROPERTY, previousIdentity);
         if (previousProfile == null) {
             System.clearProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY);
         } else {
@@ -40,6 +49,41 @@ public class GpuCheckedExecutionPlanTest {
             System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY,
                     previousSemanticBackend);
         }
+    }
+
+    private static void restoreProperty(final String property, final String value) {
+        if (value == null) System.clearProperty(property);
+        else System.setProperty(property, value);
+    }
+
+    @Test
+    public void fingerprintTraversalIsCapturedIndependentlyOfIdentity() {
+        System.setProperty(GpuCheckedExecutionPlan.PROFILE_PROPERTY, "checked-auto");
+        for (String identity : new String[] {"fp64-digest", "normalized64"}) {
+            System.setProperty(GpuCheckedIdentity.PROPERTY, identity);
+            System.clearProperty(TRAVERSAL_PROPERTY);
+            final GpuCheckedExecutionPlan cursor = GpuCheckedExecutionPlan.forRequirements(
+                    Profile.CHECKED_AUTO, EnumSet.noneOf(Requirement.class));
+            System.setProperty(TRAVERSAL_PROPERTY, "presort");
+            final GpuCheckedExecutionPlan presort = GpuCheckedExecutionPlan.forRequirements(
+                    Profile.CHECKED_AUTO, EnumSet.noneOf(Requirement.class));
+            assertFalse(cursor.usesFingerprintPresort());
+            assertTrue(presort.usesFingerprintPresort());
+            assertTrue(cursor.identity() == presort.identity());
+        }
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void fingerprintPresortCannotUseHostBackend() {
+        System.setProperty(TRAVERSAL_PROPERTY, "presort");
+        System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, "host");
+        GpuCheckedExecutionPlan.forRequirements(Profile.CHECKED_AUTO, EnumSet.noneOf(Requirement.class));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void unknownFingerprintTraversalIsRejected() {
+        System.setProperty(TRAVERSAL_PROPERTY, "unknown");
+        GpuCheckedExecutionPlan.configuredProfile();
     }
 
     @Test

@@ -2,6 +2,9 @@ package tlc2.tool.gpu;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Collections;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 
@@ -298,8 +301,138 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         compileConstant(expr);
     }
 
+    private static final class RuntimeArgument {
+        final int slot;
+        RuntimeArgument(final int slot) { this.slot = slot; }
+    }
+
+    private static final class RecursiveFunction {
+        final OpDefNode definition;
+        final boolean primed;
+        final Map<SymbolNode, Object> captures;
+        final List<Integer> callers = new ArrayList<Integer>();
+        int entry = -1;
+        RecursiveFunction(OpDefNode definition, boolean primed, Map<SymbolNode, Object> captures) {
+            this.definition = definition; this.primed = primed; this.captures = captures;
+        }
+    }
+
+    // Functions and argument thunks are emitted once, after the expression's RETURN.
+    // An already registered function is reused before its body is compiled.
+    @SuppressWarnings("unchecked")
+    private void compileRecursiveCall(final OpDefNode definition, final ExprOrOpArgNode[] args) {
+        if (definition.getParams().length != args.length) throw unsupported("recursive call arity mismatch");
+        for (FormalParamNode formal : definition.getParams()) {
+            if (formal.getArity() != 0) throw unsupported("recursive higher-order parameters require closures");
+        }
+        if (builder.calls == null) builder.calls = new ArrayList<RecursiveFunction>();
+        final List<RecursiveFunction> functions = (List<RecursiveFunction>) builder.calls;
+        final Map<SymbolNode, Object> captures = recursiveCaptures(definition);
+        RecursiveFunction found = null;
+        for (RecursiveFunction f : functions) {
+            if (f.definition == definition && f.primed == nextStateReads && sameCaptures(f.captures, captures)) {
+                found = f; break;
+            }
+        }
+        if (found == null) {
+            final RecursiveFunction function = new RecursiveFunction(definition, nextStateReads, captures);
+            functions.add(function);
+            final Context lexical = context;
+            final Map<SymbolNode, OpDefNode> lexicalOps = new HashMap<SymbolNode, OpDefNode>(localOps);
+            builder.subprograms.add(new Runnable() { public void run() {
+                function.entry = builder.currentOffset();
+                for (Integer call : function.callers) builder.patchOperand(call,
+                        ((long) args.length << 32) | (long) function.entry);
+                builder.emit(GpuCheckedTlaIR.OP_FUNCTION,
+                        ((long) GpuCheckedTlaIR.CALL_ABI_VERSION << 32) | args.length
+                        | (strictSingleFormal(definition) ? 0x10000L : 0L));
+                Context bindings = lexical;
+                for (int i = definition.getParams().length - 1; i >= 0; i--) {
+                    final FormalParamNode formal = definition.getParams()[i];
+                    final int slot = locals.slot(formal);
+                    bindings = bindings.cons(formal, new RuntimeArgument(slot));
+                    builder.emit(GpuCheckedTlaIR.OP_BIND_ARGUMENT, slot);
+                }
+                new GpuCheckedTlaIRCompiler(tool, bindings, vars, builder, locals, lexicalOps,
+                        function.primed).compileExpr(definition.getBody());
+                builder.emit(GpuCheckedTlaIR.OP_SUBRETURN);
+            }});
+            found = function;
+        }
+        for (final ExprOrOpArgNode argument : args) {
+            if (!(argument instanceof ExprNode)) throw unsupported("recursive operator-valued actual parameter");
+            final int thunk = builder.emitJump(GpuCheckedTlaIR.OP_THUNK);
+            builder.subprograms.add(new Runnable() { public void run() {
+                builder.patchOperand(thunk, builder.currentOffset());
+                compileExpr(argument);
+                builder.emit(GpuCheckedTlaIR.OP_SUBRETURN);
+            }});
+        }
+        final int call = builder.emitJump(GpuCheckedTlaIR.OP_CALL);
+        if (found.entry >= 0) builder.patchOperand(call, ((long) args.length << 32) | found.entry);
+        else found.callers.add(Integer.valueOf(call));
+    }
+
+    private Map<SymbolNode, Object> recursiveCaptures(final OpDefNode definition) {
+        final GpuCheckedRecursiveAnalysis.Summary summary = new GpuCheckedRecursiveAnalysis().of(definition);
+        final Set<SymbolNode> symbols = Collections.newSetFromMap(new IdentityHashMap<SymbolNode, Boolean>());
+        symbols.addAll(summary.reads); symbols.addAll(summary.primed);
+        for (FormalParamNode parameter : definition.getParams()) symbols.remove(parameter);
+        final Map<SymbolNode, Object> result = new IdentityHashMap<SymbolNode, Object>();
+        for (SymbolNode symbol : symbols) {
+            final Object value = context.lookup(symbol);
+            if (value != null) result.put(symbol, value);
+        }
+        return result;
+    }
+
+    /** Conservative strictness proof; unfamiliar control flow retains ordinary calls. */
+    private static boolean strictSingleFormal(final OpDefNode definition) {
+        if (definition.getParams().length != 1 || !(definition.getBody() instanceof OpApplNode)) return false;
+        final OpApplNode body = (OpApplNode) definition.getBody();
+        if (BuiltInOPs.getOpCode(body.getOperator().getName()) != OPCODE_ite) return false;
+        return forcesFormal(body.getArgs()[0], definition.getParams()[0]);
+    }
+
+    private static boolean forcesFormal(final SemanticNode expression, final FormalParamNode formal) {
+        if (!(expression instanceof OpApplNode)) return false;
+        final OpApplNode appl = (OpApplNode) expression;
+        if (appl.getOperator() == formal) return true;
+        final String name = appl.getOperator().getName().toString();
+        final int opcode = BuiltInOPs.getOpCode(appl.getOperator().getName());
+        final boolean strict = opcode == OPCODE_eq || opcode == OPCODE_in
+                || opcode == OPCODE_fa || opcode == OPCODE_lnot
+                || "+".equals(name) || "-".equals(name) || "*".equals(name)
+                || "<".equals(name) || "<=".equals(name) || ">".equals(name)
+                || ">=".equals(name) || "\\leq".equals(name) || "\\geq".equals(name);
+        if (!strict) return false;
+        for (ExprOrOpArgNode arg : appl.getArgs()) if (forcesFormal(arg, formal)) return true;
+        return false;
+    }
+
+    private static boolean sameCaptures(Map<SymbolNode, Object> a, Map<SymbolNode, Object> b) {
+        if (a.size() != b.size()) return false;
+        for (Map.Entry<SymbolNode, Object> entry : a.entrySet()) {
+            final Object left = entry.getValue(), right = b.get(entry.getKey());
+            if (left == right) continue;
+            if (left instanceof RuntimeArgument && right instanceof RuntimeArgument
+                    && ((RuntimeArgument) left).slot == ((RuntimeArgument) right).slot) continue;
+            // Compiler substitutions retain the exact source expression and outer environment.
+            if (left instanceof GpuSubstitution && right instanceof GpuSubstitution) {
+                final GpuSubstitution x = (GpuSubstitution) left, y = (GpuSubstitution) right;
+                if (x.expression == y.expression && x.context == y.context) continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
     private boolean compileContextBinding(final SymbolNode symbol) {
         final Object bound = context.lookup(symbol);
+        if (bound instanceof RuntimeArgument) {
+            builder.emit(GpuCheckedTlaIR.OP_FORCE_LOCAL, ((RuntimeArgument) bound).slot);
+            return true;
+        }
         if (bound instanceof GpuSubstitution) {
             final GpuSubstitution substitution = (GpuSubstitution) bound;
             final GpuCheckedTlaIRCompiler nested = new GpuCheckedTlaIRCompiler(tool, substitution.context, vars,
@@ -547,8 +680,8 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
             final OpDefNode opDef = resolved instanceof OpDefNode
                     ? (OpDefNode) resolved : (OpDefNode) op;
             if (opDef.getInRecursive()) {
-                throw unsupported("recursive operator requires GPU call-frame support: "
-                        + opDef.getName() + " at " + opDef.getLocation());
+                compileRecursiveCall(opDef, args);
+                return;
             }
             final OpDefNode lexicalDef = localOps.get(op);
             final Context opContext = tool.getOpContext(opDef, args, context, true);
@@ -757,8 +890,22 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         }
     }
 
+    private boolean containsRuntimeArgument(SemanticNode node, Set<SemanticNode> seen) {
+        if (node == null || !seen.add(node)) return false;
+        if (node instanceof OpApplNode) {
+            OpApplNode appl = (OpApplNode) node;
+            Object bound = context.lookup(appl.getOperator());
+            if (bound instanceof RuntimeArgument) return true;
+            if (bound instanceof LazyValue && containsRuntimeArgument(((LazyValue) bound).expr, seen)) return true;
+            for (ExprOrOpArgNode arg : appl.getArgs()) if (containsRuntimeArgument(arg, seen)) return true;
+        }
+        return false;
+    }
+
     private void compilePrime(final ExprOrOpArgNode[] args) {
         requireArity(args, 1, "prime");
+        final Set<SemanticNode> seen = Collections.newSetFromMap(new IdentityHashMap<SemanticNode, Boolean>());
+        if (containsRuntimeArgument(args[0], seen)) throw unsupported("prime over a recursive runtime formal is not supported");
         final GpuCheckedTlaIRCompiler next = new GpuCheckedTlaIRCompiler(tool, context, vars,
                 builder, locals, localOps, true);
         next.compileExpr(args[0]);

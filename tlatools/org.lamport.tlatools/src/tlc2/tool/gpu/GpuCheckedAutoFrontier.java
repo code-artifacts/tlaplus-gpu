@@ -125,7 +125,7 @@ public final class GpuCheckedAutoFrontier {
                     GpuCheckedSemanticRuntime.activate();
                 }
             } catch (RuntimeException | UnsatisfiedLinkError runtimeFailure) {
-                if (!semanticDescriptor.enabled()) throw runtimeFailure;
+                if (plan.usesFingerprintPresort() || !semanticDescriptor.enabled()) throw runtimeFailure;
                 GpuCheckedSemanticRuntime.fallback(
                         "GPU semantic initialization failed: "
                                 + runtimeFailure.getMessage());

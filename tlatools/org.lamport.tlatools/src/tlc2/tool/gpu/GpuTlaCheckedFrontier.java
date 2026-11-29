@@ -75,11 +75,13 @@ public final class GpuTlaCheckedFrontier {
     private static int baseHeapWords = 0;
     private static GpuCheckedTlaSuccessorIR cachedIR = null;
     private static long[] cachedExprProgram = null;
+    private static long[] cachedExprLens = null;
     private static long[] cachedConstantHeap = null;
     private static boolean segmented = false;
     private static boolean gpuSegmented = false;
     private static int segmentMaxStates = 0;
     private static int segmentBatchStates = 32768;
+    private static int generationMaxStates = 0;
     private static int gpuJavaBatchBytes = 67108864;
     private static int nativeHeapWords = 0;
     private static Deque<HostSegment> currentSegments = new ArrayDeque<HostSegment>();
@@ -91,6 +93,7 @@ public final class GpuTlaCheckedFrontier {
     private static String[] variableNames = new String[0];
     private static CheckedValueEncoder.EncodedSemanticState semanticTemplate = null;
     private static InitialBatchBuilder initialBatchBuilder = null;
+    private static boolean fingerprintTraversalTrace;
     private static GpuHostBatchBuilder initialTransferBuilder = null;
     private static boolean initialFinished = false;
     private static ITool propertyTool = null;
@@ -114,6 +117,7 @@ public final class GpuTlaCheckedFrontier {
         variableCount = varCount;
         cachedIR = null;
         cachedExprProgram = null;
+        cachedExprLens = null;
         cachedConstantHeap = null;
         final String frontierMode = System.getProperty("tlc.gpu.generic.frontier", "resident");
         segmented = "host-segmented".equalsIgnoreCase(frontierMode);
@@ -153,6 +157,12 @@ public final class GpuTlaCheckedFrontier {
         final int gcMaxSkippedLayers = Integer.getInteger("tlc.gpu.generic.gc.max.skip.layers", 4);
         final int batchStates = Integer.getInteger("tlc.gpu.generic.batch.states", 32768);
         segmentBatchStates = Math.max(1024, batchStates);
+        // Optional pre-generation partition. Zero preserves the original descriptors.
+        generationMaxStates = Integer.getInteger(
+                "tlc.gpu.generic.gpu.segment.generation.max.states", 0);
+        if (generationMaxStates < 0 || (generationMaxStates > 0 && !gpuSegmented)) {
+            throw new IllegalArgumentException("generation source limit requires gpu-segmented mode and a nonnegative value");
+        }
         segmentMaxStates = Integer.getInteger("tlc.gpu.generic.frontier.segment.max.states",
                 Math.max(262144, Math.min(maxStates, 1048576)));
         final long defaultAcceptedStates = Math.min(4194304L,
@@ -216,6 +226,14 @@ public final class GpuTlaCheckedFrontier {
                 ? 0 : ir.livenessActionExprCount();
         final int nativeMode = gpuSegmented ? 2 : (segmented ? 1 : 0);
         final boolean gpuSemantic = descriptor != null && descriptor.enabled();
+        final boolean presort = plan != null && plan.usesFingerprintPresort();
+        final boolean traceTraversal = gpuSemantic && Boolean.getBoolean("tlc.gpu.checked.fingerprint.trace");
+        fingerprintTraversalTrace = traceTraversal;
+        final int sortWords = presort ? Integer.parseInt(
+                System.getProperty("tlc.gpu.checked.fingerprint.presort.words", "256")) : 0;
+        if (presort && (!gpuSemantic || !gpuSegmented || sortWords < 1 || sortWords > (1 << 20))) {
+            throw new IllegalArgumentException("GPU fingerprint presort requires gpu-segmented semantics and 1..1048576 workspace words per lane");
+        }
         GpuCheckedNativeBackend.semanticBackendPrepare(gpuSemantic,
                 gpuSemantic ? descriptor.modelCount() : 0,
                 gpuSemantic ? descriptor.permutationCount() : 0,
@@ -239,6 +257,11 @@ public final class GpuTlaCheckedFrontier {
                 gpuSemantic ? descriptor.valueFieldId() : 0L,
                 gpuSemantic ? descriptor.readStringId() : 0L,
                 gpuSemantic ? descriptor.writeStringId() : 0L);
+        if (gpuSemantic) {
+            final int identity = descriptor.identity().nativeCode;
+            GPUCheckedKernel.semanticIdentityPrepare(1, identity, identity == 2 ? 2 : 1);
+            if (presort || traceTraversal) GPUCheckedKernel.semanticTraversalPrepare(sortWords, traceTraversal);
+        }
         GpuCheckedNativeBackend.genericFrontierInit(nativeMaxStates, varCount, requestedHeapWords, hashCapacity,
                 Math.max(4096, stackBytes), gcEnabled, gcThresholdPercent, gcMaxSkippedLayers,
                 Math.max(1024, batchStates), nativeMode, gpuOutputHeapWords,
@@ -252,6 +275,16 @@ public final class GpuTlaCheckedFrontier {
                 ir == null || cpuLiveLabels ? new int[0] : ir.livenessStateLabelOperands(),
                 captureEdges, compactEdges,
                 captureStuttering, checkDeadlock);
+        if (gpuSemantic && Boolean.getBoolean("tlc.gpu.checked.visited.layout.report")) {
+            System.out.println("GPU visited layout v1: "
+                    + Arrays.toString(GPUCheckedKernel.semanticVisitedLayout(1)));
+        }
+        if (presort || traceTraversal) {
+            final long[] workspace = GPUCheckedKernel.semanticTraversalStats();
+            System.out.println("GPU fingerprint traversal: mode=" + (presort ? "presort" : "cursor")
+                    + ", slots=" + workspace[1] + ", wordsPerLane=" + workspace[2]
+                    + ", workspaceBytes=" + workspace[3] + ", trace=" + traceTraversal);
+        }
     }
 
     public static void loadInitial(final CheckedValueEncoder.EncodedSemanticState initial,
@@ -369,6 +402,14 @@ public final class GpuTlaCheckedFrontier {
         }
         GpuCheckedNativeBackend.genericFrontierFinishInitial((int) currentFrontierSize);
         initialFinished = true;
+        traceFingerprintTraversal(0);
+    }
+
+    private static void traceFingerprintTraversal(final int depth) {
+        if (!fingerprintTraversalTrace) return;
+        final long[] stats = GPUCheckedKernel.semanticTraversalStats();
+        System.out.println("GPU fingerprint traversal hits: depth=" + depth
+                + ", cursor=" + stats[4] + ", presort=" + stats[5]);
     }
 
     private static void flushInitialBatch() {
@@ -413,7 +454,7 @@ public final class GpuTlaCheckedFrontier {
             return stepGpuSegmented(ir);
         }
         final int frontier = GpuCheckedNativeBackend.genericFrontierStep(ir.branchTable(), ir.opTable(), cachedExprProgram,
-                ir.exprStarts(), ir.exprLens(), cachedConstantHeap);
+                ir.exprStarts(), cachedExprLens, cachedConstantHeap);
         if (GpuStateSetRecorder.enabled() && frontier > 0) {
             recordResidentSnapshot();
         }
@@ -458,7 +499,7 @@ public final class GpuTlaCheckedFrontier {
         }
         final int maxDepth = Integer.getInteger("tlc.gpu.generic.max.depth", 1000000);
         return GpuCheckedNativeBackend.genericFrontierDrain(ir.branchTable(), ir.opTable(), cachedExprProgram,
-                ir.exprStarts(), ir.exprLens(), cachedConstantHeap, maxDepth);
+                ir.exprStarts(), cachedExprLens, cachedConstantHeap, maxDepth);
     }
 
     private static void recordResidentSnapshot() {
@@ -503,7 +544,7 @@ public final class GpuTlaCheckedFrontier {
                 final long[] gpuRoots = rebaseRoots(inputBatch.roots, prefix);
                 GpuCheckedNativeBackend.genericFrontierLoadSegment(gpuHeap, gpuRoots, prefix);
                 final long[] packet = GpuCheckedNativeBackend.genericFrontierRunSegment(ir.branchTable(), ir.opTable(),
-                        cachedExprProgram, ir.exprStarts(), ir.exprLens(), cachedConstantHeap);
+                        cachedExprProgram, ir.exprStarts(), cachedExprLens, cachedConstantHeap);
                 final HostSegment output = HostSegment.fromPacket(packet, GpuCheckedTlaSuccessorIR.STATUS_OK);
                 if (output != null && output.stateCount() > 0) {
                     recordValidationStates(nextDepth, output.heap, output.roots);
@@ -545,12 +586,16 @@ public final class GpuTlaCheckedFrontier {
         long nextSize = 0L;
         if (csrPipeline != null) csrPipeline.beginDepth(frontierDepth);
         while (!gpuCurrentSegments.isEmpty()) {
-            final GpuHostBatch input = gpuCurrentSegments.removeFirst();
+            final GpuHostBatch queuedInput = gpuCurrentSegments.removeFirst();
+            final GpuHostBatch input = generationMaxStates == 0 ? queuedInput
+                    : new GpuHostBatch(queuedInput.dynamicHeap, queuedInput.absoluteRoots,
+                            splitSourceDescriptors(queuedInput.segmentDescriptors,
+                                    variableCount, generationMaxStates));
             final long nativeStarted = timings ? System.nanoTime() : 0L;
             final Object[] output = GpuCheckedNativeBackend.genericFrontierRunGpuSegment(input.dynamicHeap,
                     input.absoluteRoots, input.segmentDescriptors, fixedPrefixWords(),
                     ir.branchTable(), ir.opTable(), cachedExprProgram, ir.exprStarts(),
-                    ir.exprLens(), cachedConstantHeap, csrPipeline);
+                    cachedExprLens, cachedConstantHeap, csrPipeline);
             if (timings) nativeNanos += System.nanoTime() - nativeStarted;
             inputSegments++;
             if (output == null || output.length == 0
@@ -628,6 +673,7 @@ public final class GpuTlaCheckedFrontier {
                     + ", csrWaitWallMs=" + drainNanos / 1.0e6
                     + ", layerWallMs=" + (System.nanoTime() - layerStarted) / 1.0e6);
         }
+        traceFingerprintTraversal(nextDepth);
         if (nextSize == 0L && symmetryInvariantChecker != null) symmetryInvariantChecker.report(true);
         return (int) nextSize;
     }
@@ -1058,6 +1104,8 @@ public final class GpuTlaCheckedFrontier {
         }
         cachedIR = ir;
         cachedExprProgram = rebaseConstants(ir.exprProgram());
+        cachedExprLens = GpuCheckedNativeBackend.usesSemanticLibrary()
+                ? ir.semanticDeviceExprLens() : ir.exprLens();
         cachedConstantHeap = CheckedValueEncoder.rebasedSemanticHeap(ir.constantHeap(), baseHeapWords);
     }
 
@@ -1188,6 +1236,47 @@ public final class GpuTlaCheckedFrontier {
             targetFingerprints = new long[edgeCount];
             actionLabelBits = new long[edgeCount];
         }
+    }
+
+    /** Partition only source root ranges before any generation side effects.
+     * Each slice retains the original immutable value heap and source order.
+     * Native consumes/compacts each slice before resetting its temporary heap.
+     * No failed generation is retried and stable IDs remain session-wide.
+     */
+    static int[] splitSourceDescriptors(final int[] descriptors, final int vars,
+            final int limit) {
+        if (vars <= 0 || limit <= 0 || descriptors.length == 0
+                || descriptors.length % 4 != 0) {
+            throw new IllegalArgumentException("invalid generation source partition");
+        }
+        long count = 0;
+        for (int d = 0; d < descriptors.length; d += 4) {
+            final int roots = descriptors[d + 3];
+            if (descriptors[d] < 0 || descriptors[d + 1] < 0 || descriptors[d + 2] < 0
+                    || roots <= 0 || roots % vars != 0
+                    || descriptors[d + 2] > Integer.MAX_VALUE - roots) {
+                throw new IllegalArgumentException("invalid generation source descriptor");
+            }
+            count += ((long) roots / vars + limit - 1L) / limit;
+        }
+        if (count > Integer.MAX_VALUE / 4) {
+            throw new IllegalArgumentException("generation descriptor count exceeds Java array range");
+        }
+        if (count == descriptors.length / 4) return descriptors;
+        final int[] result = new int[(int) count * 4];
+        int out = 0;
+        for (int d = 0; d < descriptors.length; d += 4) {
+            final int states = descriptors[d + 3] / vars;
+            for (int first = 0; first < states;) {
+                final int n = Math.min(limit, states - first);
+                result[out++] = descriptors[d];
+                result[out++] = descriptors[d + 1];
+                result[out++] = descriptors[d + 2] + first * vars;
+                result[out++] = n * vars;
+                first += n;
+            }
+        }
+        return result;
     }
 
     private static final class GpuHostBatch {

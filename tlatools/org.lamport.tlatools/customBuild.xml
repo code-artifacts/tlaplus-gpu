@@ -369,7 +369,7 @@
 					src/tla2sany/parser/Token.09-09-07,
 					src/tla2sany/parser/TokenMgrError.09-09-07"/>
 			<fileset dir="${doc.dir}" includes="License.txt"/>
-			<fileset dir="${test.class.dir}">
+			<fileset dir="${test.class.dir}" erroronmissingdir="false">
 				<include name="**/tlc2/tool/CommonTestCase*.class" />
 				<include name="**/tlc2/tool/liveness/ModelCheckerTestCase*.class" />
 				<include name="**/tlc2/tool/liveness/tlc2.tool.liveness.TTraceModelCheckerTestCase*.class" />
@@ -421,7 +421,7 @@
 	</target>
 
 	<!-- Compiles the TLA+ tools *test* code -->
-	<target name="compile-test">
+	<target name="compile-test" unless="test.skip">
 		<!-- compile unit tests -->
 		<mkdir dir="${test.class.dir}" />
 		<javac
