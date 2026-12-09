@@ -1,0 +1,7 @@
+model	warpspec_gpu_status	warpspec_repeats	state_bytes	warpspec_wall_median_s	warpspec_wall_min_s	warpspec_wall_max_s	warpspec_search_median_s	tlc_gpu_sample	tlc_gpu_s	tlc_over_warpspec_wall	generated	distinct	depth
+TwoPhaseP11	ok	3	8	0.96	0.95	1.17	0.640097	2026-12-08 process wall	420.45	437.969	5371377666	366993408	35
+MCPaxos	ok	3	32	2.50	2.49	3.27	0.019882	2026-12-08 process wall	212.67	85.068	70696917	8220065	33
+MCPaxosSmall	ok	3	40	7.19	7.18	8.36	0.845373	2026-12-04 TLC Finished in	9240	1285.118	1989044549	212299521	41
+TwoPhaseRM7	ok	3	8	0.25	0.25	0.46	0.001144	2026-12-08 process wall	1.76	7.040	2744706	296448	23
+MultiPaxosMCno	compiler_rejected	0						2026-12-04 TLC Finished in	7560		608476261	222468367	37
+TwoPhaseRM12	ok	3	8	4.09	3.81	4.15	3.207767	TLC GPU capacity blocked			35046670338	2193563648	38

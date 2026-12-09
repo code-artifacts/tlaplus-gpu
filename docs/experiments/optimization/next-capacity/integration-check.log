@@ -1,0 +1,537 @@
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1728927937936153491/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1728927937936153491/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1728927937936153491/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1728927937936153491/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1728927937936153491/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:47:52)
+ACCEPTED_VALUES_COMPLETE layers=6 previsited_candidates=NOT_VALIDATED temporal_decision=NOT_REQUESTED
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2758683231443677515/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2758683231443677515/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2758683231443677515/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2758683231443677515/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2758683231443677515/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:47:53)
+GPU semantic backend: requested=unified, enabled=true, permutations=1, modelValues=0, compiledInvariants=[0, 1], unified=true, hostInvariants=[], gpuActionProperties=[], hostActionProperties=[], liveLabels=cpu, identity=GPU-semantic-visited, identityMode=legacy64, snapshotIsolation=false
+ACCEPTED_VALUES_COMPLETE layers=6 previsited_candidates=NOT_VALIDATED temporal_decision=NOT_REQUESTED
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1548176147919251325/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1548176147919251325/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1548176147919251325/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1548176147919251325/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-1548176147919251325/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:47:56)
+GPU semantic backend: requested=unified, enabled=true, permutations=1, modelValues=0, compiledInvariants=[0, 1], unified=true, hostInvariants=[], gpuActionProperties=[], hostActionProperties=[], liveLabels=cpu, identity=GPU-semantic-visited, identityMode=legacy64, snapshotIsolation=false
+INVARIANT_PLAN projected=0
+NEXT_PLAN splitDomains=6 partitions=4
+NEXT_LAYOUT branches=58 split=6 taskTable=0 adjacentSources=0
+NEXT_TASK_PLAN branches=58 tasksPerSource=0
+CHECKED_NEXT_LAUNCH source=0 sources=1 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=1 launches=1 min=1 max=1
+FOCUSED_CANDIDATE_TRACE depth=1 sources=1 candidates=4
+CHECKED_COMPACTION retries=0 peakWords=3030
+CHECKED_NEXT_LAUNCH source=0 sources=4 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=4 launches=1 min=4 max=4
+FOCUSED_CANDIDATE_TRACE depth=2 sources=4 candidates=28
+CHECKED_COMPACTION retries=0 peakWords=4450
+CHECKED_NEXT_LAUNCH source=0 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=16 sources=2 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=18 launches=2 min=2 max=16
+FOCUSED_CANDIDATE_TRACE depth=3 sources=18 candidates=132
+CHECKED_COMPACTION retries=0 peakWords=12254
+CHECKED_NEXT_LAUNCH source=0 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=16 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=4 sources=31 candidates=282
+CHECKED_COMPACTION retries=0 peakWords=25253
+CHECKED_NEXT_LAUNCH source=31 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=47 sources=5 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=21 launches=2 min=5 max=16
+FOCUSED_CANDIDATE_TRACE depth=4 sources=21 candidates=160
+CHECKED_COMPACTION retries=0 peakWords=16543
+CHECKED_NEXT_LAUNCH source=0 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=16 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=322
+CHECKED_COMPACTION retries=0 peakWords=32202
+CHECKED_NEXT_LAUNCH source=31 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=47 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=259
+CHECKED_COMPACTION retries=0 peakWords=29029
+CHECKED_NEXT_LAUNCH source=62 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=78 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=279
+CHECKED_COMPACTION retries=0 peakWords=29952
+CHECKED_NEXT_LAUNCH source=93 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=109 sources=11 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=27 launches=2 min=11 max=16
+FOCUSED_CANDIDATE_TRACE depth=5 sources=27 candidates=219
+CHECKED_COMPACTION retries=0 peakWords=25785
+CHECKED_NEXT_LAUNCH source=120 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=136 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=255
+CHECKED_COMPACTION retries=0 peakWords=24280
+CHECKED_NEXT_LAUNCH source=151 sources=4 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=4 launches=1 min=4 max=4
+FOCUSED_CANDIDATE_TRACE depth=5 sources=4 candidates=30
+CHECKED_COMPACTION retries=0 peakWords=6672
+CHECKED_NEXT_LAUNCH source=0 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=16 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=347
+CHECKED_COMPACTION retries=0 peakWords=37803
+CHECKED_NEXT_LAUNCH source=31 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=47 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=284
+CHECKED_COMPACTION retries=0 peakWords=34790
+CHECKED_NEXT_LAUNCH source=62 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=78 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=293
+CHECKED_COMPACTION retries=0 peakWords=34926
+CHECKED_NEXT_LAUNCH source=93 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=109 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=318
+CHECKED_COMPACTION retries=0 peakWords=34941
+CHECKED_NEXT_LAUNCH source=124 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=140 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=278
+CHECKED_COMPACTION retries=0 peakWords=33912
+CHECKED_NEXT_LAUNCH source=155 sources=1 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=1 launches=1 min=1 max=1
+FOCUSED_CANDIDATE_TRACE depth=6 sources=1 candidates=7
+CHECKED_COMPACTION retries=0 peakWords=7619
+CHECKED_NEXT_LAUNCH source=156 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=172 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=276
+CHECKED_COMPACTION retries=0 peakWords=29832
+CHECKED_NEXT_LAUNCH source=187 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=203 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=280
+CHECKED_COMPACTION retries=0 peakWords=32473
+CHECKED_NEXT_LAUNCH source=218 sources=9 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=9 launches=1 min=9 max=9
+FOCUSED_CANDIDATE_TRACE depth=6 sources=9 candidates=72
+CHECKED_COMPACTION retries=0 peakWords=12449
+CHECKED_NEXT_LAUNCH source=227 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=243 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=309
+CHECKED_COMPACTION retries=0 peakWords=33854
+CHECKED_NEXT_LAUNCH source=258 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=274 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=322
+CHECKED_COMPACTION retries=0 peakWords=32449
+CHECKED_NEXT_LAUNCH source=289 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=305 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=279
+CHECKED_COMPACTION retries=0 peakWords=32224
+CHECKED_NEXT_LAUNCH source=320 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=336 sources=9 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=25 launches=2 min=9 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=25 candidates=229
+CHECKED_COMPACTION retries=0 peakWords=25111
+CHECKED_NEXT_LAUNCH source=345 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=361 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=233
+CHECKED_COMPACTION retries=0 peakWords=27462
+CHECKED_NEXT_LAUNCH source=376 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=392 sources=15 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=2 min=15 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=237
+CHECKED_COMPACTION retries=0 peakWords=27662
+CHECKED_NEXT_LAUNCH source=407 sources=16 tasksPerSource=4
+CHECKED_NEXT_LAUNCH source=423 sources=4 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=20 launches=2 min=4 max=16
+FOCUSED_CANDIDATE_TRACE depth=6 sources=20 candidates=154
+CHECKED_COMPACTION retries=0 peakWords=20332
+CHECKED_NEXT_LAUNCH source=427 sources=1 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=1 launches=1 min=1 max=1
+FOCUSED_CANDIDATE_TRACE depth=6 sources=1 candidates=8
+CHECKED_COMPACTION retries=0 peakWords=3772
+ACCEPTED_VALUES_COMPLETE layers=6 previsited_candidates=NOT_VALIDATED temporal_decision=NOT_REQUESTED
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=1 ms=6.475776
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=4 ms=8.099840
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=18 ms=21.937153
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=31 ms=34.828289
+NORMALIZED_FUSED_EVENT mode=1 source_base=31 sources=21 ms=39.862144
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=31 ms=39.759872
+NORMALIZED_FUSED_EVENT mode=1 source_base=31 sources=31 ms=47.049728
+NORMALIZED_FUSED_EVENT mode=1 source_base=62 sources=31 ms=51.897312
+NORMALIZED_FUSED_EVENT mode=1 source_base=93 sources=27 ms=38.905857
+NORMALIZED_FUSED_EVENT mode=1 source_base=120 sources=31 ms=62.314495
+NORMALIZED_FUSED_EVENT mode=1 source_base=151 sources=4 ms=13.112320
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=31 ms=59.446274
+NORMALIZED_FUSED_EVENT mode=1 source_base=31 sources=31 ms=41.175201
+NORMALIZED_FUSED_EVENT mode=1 source_base=62 sources=31 ms=44.507137
+NORMALIZED_FUSED_EVENT mode=1 source_base=93 sources=31 ms=62.375935
+NORMALIZED_FUSED_EVENT mode=1 source_base=124 sources=31 ms=66.210815
+NORMALIZED_FUSED_EVENT mode=1 source_base=155 sources=1 ms=8.569856
+NORMALIZED_FUSED_EVENT mode=1 source_base=156 sources=31 ms=65.515518
+NORMALIZED_FUSED_EVENT mode=1 source_base=187 sources=31 ms=59.913216
+NORMALIZED_FUSED_EVENT mode=1 source_base=218 sources=9 ms=24.573952
+NORMALIZED_FUSED_EVENT mode=1 source_base=227 sources=31 ms=70.487038
+NORMALIZED_FUSED_EVENT mode=1 source_base=258 sources=31 ms=79.795197
+NORMALIZED_FUSED_EVENT mode=1 source_base=289 sources=31 ms=70.874176
+NORMALIZED_FUSED_EVENT mode=1 source_base=320 sources=25 ms=54.478848
+NORMALIZED_FUSED_EVENT mode=1 source_base=345 sources=31 ms=54.870014
+NORMALIZED_FUSED_EVENT mode=1 source_base=376 sources=31 ms=59.615231
+NORMALIZED_FUSED_EVENT mode=1 source_base=407 sources=20 ms=58.285057
+NORMALIZED_FUSED_EVENT mode=1 source_base=427 sources=1 ms=9.464768
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-17522420948992628732/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-17522420948992628732/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-17522420948992628732/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-17522420948992628732/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-17522420948992628732/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:47:58)
+FOCUSED_TRACE_ORACLE_PASS layers=6 candidates=5896 new=1773 ids=1773 full_candidate_multiset=true legacy64_zero_digest=true classification=true stable_id_bijection=true digest_cross_run=COMPARE_OUTPUT_FILES
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-5984774495271023329/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-5984774495271023329/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-5984774495271023329/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-5984774495271023329/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-5984774495271023329/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:48:00)
+ACCEPTED_VALUES_COMPLETE layers=6 previsited_candidates=NOT_VALIDATED temporal_decision=NOT_REQUESTED
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2014280892376221763/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2014280892376221763/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2014280892376221763/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2014280892376221763/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-2014280892376221763/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:48:00)
+GPU semantic backend: requested=unified, enabled=true, permutations=1, modelValues=0, compiledInvariants=[], unified=true, hostInvariants=[], gpuActionProperties=[], hostActionProperties=[], liveLabels=cpu, identity=GPU-semantic-visited, identityMode=legacy64, snapshotIsolation=false
+ACCEPTED_VALUES_COMPLETE layers=6 previsited_candidates=NOT_VALIDATED temporal_decision=NOT_REQUESTED
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-6784332038341680070/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-6784332038341680070/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-6784332038341680070/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-6784332038341680070/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-6784332038341680070/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:48:01)
+GPU semantic backend: requested=unified, enabled=true, permutations=1, modelValues=0, compiledInvariants=[], unified=true, hostInvariants=[], gpuActionProperties=[], hostActionProperties=[], liveLabels=cpu, identity=GPU-semantic-visited, identityMode=legacy64, snapshotIsolation=false
+INVARIANT_PLAN projected=0
+NEXT_PLAN splitDomains=6 partitions=4
+NEXT_LAYOUT branches=58 split=6 taskTable=0 adjacentSources=1
+NEXT_TASK_PLAN branches=58 tasksPerSource=0
+CHECKED_NEXT_LAUNCH source=0 sources=1 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=1 launches=1 min=1 max=1
+FOCUSED_CANDIDATE_TRACE depth=1 sources=1 candidates=4
+CHECKED_COMPACTION retries=0 peakWords=2884
+CHECKED_NEXT_LAUNCH source=0 sources=4 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=4 launches=1 min=4 max=4
+FOCUSED_CANDIDATE_TRACE depth=2 sources=4 candidates=28
+CHECKED_COMPACTION retries=0 peakWords=4304
+CHECKED_NEXT_LAUNCH source=0 sources=18 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=18 launches=1 min=18 max=18
+FOCUSED_CANDIDATE_TRACE depth=3 sources=18 candidates=132
+CHECKED_COMPACTION retries=0 peakWords=12108
+CHECKED_NEXT_LAUNCH source=0 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=4 sources=31 candidates=286
+CHECKED_COMPACTION retries=0 peakWords=25468
+CHECKED_NEXT_LAUNCH source=31 sources=21 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=21 launches=1 min=21 max=21
+FOCUSED_CANDIDATE_TRACE depth=4 sources=21 candidates=156
+CHECKED_COMPACTION retries=0 peakWords=16366
+CHECKED_NEXT_LAUNCH source=0 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=304
+CHECKED_COMPACTION retries=0 peakWords=31306
+CHECKED_NEXT_LAUNCH source=31 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=304
+CHECKED_COMPACTION retries=0 peakWords=31421
+CHECKED_NEXT_LAUNCH source=62 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=257
+CHECKED_COMPACTION retries=0 peakWords=29078
+CHECKED_NEXT_LAUNCH source=93 sources=25 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=25 launches=1 min=25 max=25
+FOCUSED_CANDIDATE_TRACE depth=5 sources=25 candidates=195
+CHECKED_COMPACTION retries=0 peakWords=23993
+CHECKED_NEXT_LAUNCH source=118 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=5 sources=31 candidates=248
+CHECKED_COMPACTION retries=0 peakWords=23936
+CHECKED_NEXT_LAUNCH source=149 sources=6 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=6 launches=1 min=6 max=6
+FOCUSED_CANDIDATE_TRACE depth=5 sources=6 candidates=56
+CHECKED_COMPACTION retries=0 peakWords=7930
+CHECKED_NEXT_LAUNCH source=0 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=352
+CHECKED_COMPACTION retries=0 peakWords=37974
+CHECKED_NEXT_LAUNCH source=31 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=326
+CHECKED_COMPACTION retries=0 peakWords=36816
+CHECKED_NEXT_LAUNCH source=62 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=335
+CHECKED_COMPACTION retries=0 peakWords=34662
+CHECKED_NEXT_LAUNCH source=93 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=283
+CHECKED_COMPACTION retries=0 peakWords=34526
+CHECKED_NEXT_LAUNCH source=124 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=262
+CHECKED_COMPACTION retries=0 peakWords=33574
+CHECKED_NEXT_LAUNCH source=155 sources=8 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=8 launches=1 min=8 max=8
+FOCUSED_CANDIDATE_TRACE depth=6 sources=8 candidates=66
+CHECKED_COMPACTION retries=0 peakWords=13812
+CHECKED_NEXT_LAUNCH source=163 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=339
+CHECKED_COMPACTION retries=0 peakWords=35605
+CHECKED_NEXT_LAUNCH source=194 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=274
+CHECKED_COMPACTION retries=0 peakWords=32224
+CHECKED_NEXT_LAUNCH source=225 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=281
+CHECKED_COMPACTION retries=0 peakWords=33354
+CHECKED_NEXT_LAUNCH source=256 sources=13 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=13 launches=1 min=13 max=13
+FOCUSED_CANDIDATE_TRACE depth=6 sources=13 candidates=119
+CHECKED_COMPACTION retries=0 peakWords=17316
+CHECKED_NEXT_LAUNCH source=269 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=270
+CHECKED_COMPACTION retries=0 peakWords=29453
+CHECKED_NEXT_LAUNCH source=300 sources=14 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=14 launches=1 min=14 max=14
+FOCUSED_CANDIDATE_TRACE depth=6 sources=14 candidates=108
+CHECKED_COMPACTION retries=0 peakWords=15546
+CHECKED_NEXT_LAUNCH source=314 sources=13 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=13 launches=1 min=13 max=13
+FOCUSED_CANDIDATE_TRACE depth=6 sources=13 candidates=111
+CHECKED_COMPACTION retries=0 peakWords=13698
+CHECKED_NEXT_LAUNCH source=327 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=238
+CHECKED_COMPACTION retries=0 peakWords=27578
+CHECKED_NEXT_LAUNCH source=358 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=238
+CHECKED_COMPACTION retries=0 peakWords=27578
+CHECKED_NEXT_LAUNCH source=389 sources=31 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=31 launches=1 min=31 max=31
+FOCUSED_CANDIDATE_TRACE depth=6 sources=31 candidates=264
+CHECKED_COMPACTION retries=0 peakWords=29171
+CHECKED_NEXT_LAUNCH source=420 sources=2 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=2 launches=1 min=2 max=2
+FOCUSED_CANDIDATE_TRACE depth=6 sources=2 candidates=14
+CHECKED_COMPACTION retries=0 peakWords=7369
+CHECKED_NEXT_LAUNCH source=422 sources=6 tasksPerSource=4
+CHECKED_NEXT_SEGMENT sources=6 launches=1 min=6 max=6
+FOCUSED_CANDIDATE_TRACE depth=6 sources=6 candidates=46
+CHECKED_COMPACTION retries=0 peakWords=7172
+ACCEPTED_VALUES_COMPLETE layers=6 previsited_candidates=NOT_VALIDATED temporal_decision=NOT_REQUESTED
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=1 ms=3.590144
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=4 ms=0.875520
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=18 ms=2.289600
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=31 ms=3.161088
+NORMALIZED_FUSED_EVENT mode=1 source_base=31 sources=21 ms=5.640192
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=31 ms=5.492736
+NORMALIZED_FUSED_EVENT mode=1 source_base=31 sources=31 ms=5.408832
+NORMALIZED_FUSED_EVENT mode=1 source_base=62 sources=31 ms=6.055936
+NORMALIZED_FUSED_EVENT mode=1 source_base=93 sources=25 ms=5.289984
+NORMALIZED_FUSED_EVENT mode=1 source_base=118 sources=31 ms=4.323328
+NORMALIZED_FUSED_EVENT mode=1 source_base=149 sources=6 ms=5.351424
+NORMALIZED_FUSED_EVENT mode=1 source_base=0 sources=31 ms=8.300640
+NORMALIZED_FUSED_EVENT mode=1 source_base=31 sources=31 ms=6.653952
+NORMALIZED_FUSED_EVENT mode=1 source_base=62 sources=31 ms=5.082112
+NORMALIZED_FUSED_EVENT mode=1 source_base=93 sources=31 ms=8.205312
+NORMALIZED_FUSED_EVENT mode=1 source_base=124 sources=31 ms=8.817632
+NORMALIZED_FUSED_EVENT mode=1 source_base=155 sources=8 ms=4.554752
+NORMALIZED_FUSED_EVENT mode=1 source_base=163 sources=31 ms=7.383040
+NORMALIZED_FUSED_EVENT mode=1 source_base=194 sources=31 ms=8.810496
+NORMALIZED_FUSED_EVENT mode=1 source_base=225 sources=31 ms=7.172096
+NORMALIZED_FUSED_EVENT mode=1 source_base=256 sources=13 ms=6.634496
+NORMALIZED_FUSED_EVENT mode=1 source_base=269 sources=31 ms=8.129536
+NORMALIZED_FUSED_EVENT mode=1 source_base=300 sources=14 ms=6.265856
+NORMALIZED_FUSED_EVENT mode=1 source_base=314 sources=13 ms=5.367808
+NORMALIZED_FUSED_EVENT mode=1 source_base=327 sources=31 ms=3.273728
+NORMALIZED_FUSED_EVENT mode=1 source_base=358 sources=31 ms=3.261440
+NORMALIZED_FUSED_EVENT mode=1 source_base=389 sources=31 ms=5.590080
+NORMALIZED_FUSED_EVENT mode=1 source_base=420 sources=2 ms=2.447360
+NORMALIZED_FUSED_EVENT mode=1 source_base=422 sources=6 ms=2.404352
+Parsing file /home/ubuntu/tlaplus-gpu/MCPaxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/MCPaxos.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Paxos.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Paxos.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-13034160768649157122/TLC.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-13034160768649157122/Integers.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-13034160768649157122/Naturals.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Voting.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Voting.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/TLAPS.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/TLAPS.tla)
+Parsing file /home/ubuntu/tlaplus-gpu/Consensus.tla (file:/home/ubuntu/unified-next-capacity.fUtS038S/checks/final-integration/models/Consensus.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-13034160768649157122/FiniteSets.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /home/ubuntu/unified-next-capacity.fUtS038S/tmp/tlc-13034160768649157122/Sequences.tla (jar:file:/home/ubuntu/unified-next-capacity.fUtS038S/integration/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module TLAPS
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module Consensus
+Semantic processing of module Voting
+Semantic processing of module Paxos
+Semantic processing of module TLC
+Semantic processing of module MCPaxos
+Linting of module TLAPS
+Linting of module Consensus
+Linting of module Voting
+Linting of module Paxos
+Linting of module MCPaxos
+Starting... (2026-12-03 16:48:02)
+FOCUSED_TRACE_ORACLE_PASS layers=6 candidates=5896 new=1773 ids=1773 full_candidate_multiset=true legacy64_zero_digest=true classification=true stable_id_bijection=true digest_cross_run=COMPARE_OUTPUT_FILES
+========= ERROR SUMMARY: 0 errors
+========= ERROR SUMMARY: 0 errors

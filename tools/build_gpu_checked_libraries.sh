@@ -1,49 +1,20 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-# Never overwrite the legacy library or use one filename for both checked kernels.
+# Build the unified JNI library. The historical GENERIC library uses GPUGenericTla.cu.
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-mode=${1:-host}
-nvcc=${NVCC:-nvcc}
-java_home=${JAVA_HOME:-}
-case "$mode" in
-    host) backends=(host) ;;
-    semantic) backends=(semantic) ;;
-    all) backends=(host semantic) ;;
-    *) printf 'Usage: bash tools/build_gpu_checked_libraries.sh [host|semantic|all]\n' >&2; exit 2 ;;
+case "${1:-semantic}" in
+    semantic|all) ;;
+    *) echo "Usage: $0 [semantic] [output-library]" >&2; exit 2 ;;
 esac
-
-if [[ -z "$java_home" ]]; then
-    if ! javac=$(command -v javac); then
-        printf 'Set JAVA_HOME or install a JDK with javac on PATH.\n' >&2
-        exit 1
-    fi
-    java_home=$(dirname -- "$(dirname -- "$(readlink -f -- "$javac")")")
-fi
-if [[ ! -r "$java_home/include/jni.h" || ! -r "$java_home/include/linux/jni_md.h" ]]; then
-    printf 'JNI headers were not found under %s.\n' "$java_home" >&2
-    exit 1
-fi
-
-temporary=''
-trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
-for backend in "${backends[@]}"; do
-    source=GPUCheckedHostTla.cu
-    command=("$nvcc" -O3 -std=c++17 -Xcompiler -fPIC -shared
-        -I"$java_home/include" -I"$java_home/include/linux")
-    if [[ -n "${TLC_CUDA_ARCH:-}" ]]; then
-        command+=("-arch=$TLC_CUDA_ARCH")
-    fi
-    if [[ "$backend" == host ]]; then
-        command+=(-Xlinker "--version-script=$repo/tools/gpu_checked_host.exports")
-    fi
-    if [[ "$backend" == semantic ]]; then source=GPUCheckedTla.cu; fi
-    target="$repo/libtlc_gpu_checked_${backend}.so"
-    temporary=$(mktemp "$repo/.libtlc_gpu_checked_${backend}.XXXXXX.so")
-    command+=(-o "$temporary" "$repo/tlatools/org.lamport.tlatools/src/tlc2/tool/gpu/$source")
-    "${command[@]}"
-    chmod 755 "$temporary"
-    mv -f -- "$temporary" "$target"
-    temporary=''
-    sha256sum "$target"
-done
+target=${2:-$repo/libtlc_gpu_checked_semantic.so}
+java_home=${JAVA_HOME:-$(dirname -- "$(dirname -- "$(readlink -f -- "$(command -v javac)")")")}
+temporary=$(mktemp -- "$(dirname -- "$target")/.unified.XXXXXXXX.so")
+trap 'rm -f -- "$temporary"' EXIT
+arch=(-gencode arch=compute_60,code=sm_89)
+if [[ -n ${TLC_CUDA_ARCH:-} ]]; then arch=(-arch="$TLC_CUDA_ARCH"); fi
+"${NVCC:-nvcc}" -O3 "${arch[@]}" -std=c++17 -Xcompiler -fPIC -shared --split-compile 8 \
+    -I"$java_home/include" -I"$java_home/include/linux" \
+    "$repo/tlatools/org.lamport.tlatools/src/tlc2/tool/gpu/GPUCheckedTla.cu" -o "$temporary"
+chmod 755 "$temporary"
+mv -fT -- "$temporary" "$target"

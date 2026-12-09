@@ -1,0 +1,5 @@
+model	start	end	exit_code	result	log
+TwoPhase.cfg	2026-12-03T20:22:36+08:00	2026-12-03T20:33:46+08:00	0	passed	/home/ubuntu/tlaplus-gpu/states/formal-legacy64/20261203-201951.KZoiYkfd/TwoPhase/run.log
+MCPaxos.cfg	2026-12-03T20:33:46+08:00	2026-12-03T20:44:08+08:00	0	passed	/home/ubuntu/tlaplus-gpu/states/formal-legacy64/20261203-201951.KZoiYkfd/MCPaxos/run.log
+MCPaxosSmall.cfg	2026-12-03T20:44:08+08:00	2026-12-04T04:46:30+08:00	0	passed	/home/ubuntu/tlaplus-gpu/states/formal-legacy64/20261203-201951.KZoiYkfd/MCPaxosSmall/run.log
+TwoPhaseRM7.cfg	2026-12-04T04:46:30+08:00	2026-12-04T04:46:32+08:00	0	passed	/home/ubuntu/tlaplus-gpu/states/formal-legacy64/20261203-201951.KZoiYkfd/TwoPhaseRM7/run.log

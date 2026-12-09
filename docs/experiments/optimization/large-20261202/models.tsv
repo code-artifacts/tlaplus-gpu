@@ -1,0 +1,7 @@
+set	label	spec	config
+large	slushlarge	experiment/middle/Slush/Slush.tla	experiment/middle/Slush/SlushLarge.cfg
+large	nanolarge	experiment/middle/Nano/MCNano.tla	experiment/middle/Nano/MCNanoLarge.cfg
+large	kvlarge	experiment/large/KVStore/MCKVS.tla	experiment/large/KVStore/MCKVSSafetyLarge.cfg
+large	aba	experiment/large/abaasynbyz/aba_asyn_byz.tla	experiment/large/abaasynbyz/aba_asyn_byz.cfg
+large	paxos	MCPaxos.tla	MCPaxos.cfg
+large	slushmedium	experiment/middle/Slush/Slush.tla	experiment/middle/Slush/SlushMedium.cfg

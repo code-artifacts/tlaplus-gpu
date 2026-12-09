@@ -10,9 +10,9 @@ semantic_config=${TLC_CONFIG:-$semantic_repo/experiment/simple/KVStore/MCKVsnap.
 semantic_model=${TLC_MODEL:-$semantic_repo/experiment/simple/KVStore/MCKVsnap.tla}
 
 case "$semantic_mode" in
-    all) semantic_modes=(cpu host gpu unified) ;;
-    cpu|host|gpu|unified) semantic_modes=("$semantic_mode") ;;
-    *) printf 'Usage: bash tools/validate_gpu_semantic.sh [all|cpu|host|gpu|unified] [output-directory]\n' >&2; exit 2 ;;
+    all) semantic_modes=(cpu unified) ;;
+    cpu|unified) semantic_modes=("$semantic_mode") ;;
+    *) printf 'Usage: bash tools/validate_gpu_semantic.sh [all|cpu|unified] [output-directory]\n' >&2; exit 2 ;;
 esac
 
 for semantic_run in "${semantic_modes[@]}"; do
@@ -67,8 +67,7 @@ for semantic_run in "${semantic_modes[@]}"; do
     semantic_artifacts=("$semantic_repo/tlatools/org.lamport.tlatools/dist/tla2tools.jar"
         "$semantic_config" "$semantic_model")
     case "$semantic_run" in
-        host) semantic_artifacts+=("$semantic_repo/libtlc_gpu_checked_host.so") ;;
-        gpu|unified) semantic_artifacts+=("$semantic_repo/libtlc_gpu_checked_semantic.so") ;;
+        unified) semantic_artifacts+=("$semantic_repo/libtlc_gpu_checked_semantic.so") ;;
     esac
     sha256sum "${semantic_artifacts[@]}" > "$semantic_directory/artifacts.sha256"
     LD_LIBRARY_PATH="$semantic_repo${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
@@ -77,6 +76,6 @@ done
 
 if [[ "$semantic_mode" == all ]]; then
     python3 "$semantic_repo/tools/compare_gpu_semantic_layers.py" \
-        "$semantic_output/cpu" "$semantic_output/host" "$semantic_output/gpu" "$semantic_output/unified" \
+        "$semantic_output/cpu" "$semantic_output/unified" \
         | tee "$semantic_output/comparison.txt"
 fi

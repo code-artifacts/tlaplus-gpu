@@ -6,9 +6,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-import tlc2.tool.Action;
 import tlc2.tool.ITool;
-import tlc2.tool.TLCState;
 import tlc2.tool.gpu.GpuCheckedExecutionPlan.Requirement;
 import tlc2.tool.liveness.ILiveCheck;
 import tlc2.util.FP64;
@@ -82,7 +80,6 @@ final class GpuCheckedSemanticDescriptor {
             final ILiveCheck liveCheck) {
         final boolean requested = GpuCheckedExecutionPlan
                 .isGpuSemanticBackendRequested();
-        final boolean unified = GpuCheckedExecutionPlan.isUnifiedRequested();
         if (!requested) return disabled(false, "not requested");
         try {
             if (tool == null || plan == null || ir == null || initial == null) {
@@ -92,15 +89,12 @@ final class GpuCheckedSemanticDescriptor {
                 return disabled(true, "profile is not checked-auto");
             }
             if (plan.requirements().contains(Requirement.VIEW)) {
-                if (!unified || ir.view() == null) {
+                if (ir.view() == null) {
                     return disabled(true, "VIEW requires a compiled unified GPU identity expression");
                 }
                 final String viewFailure = CheckedValueEncoder.exactSemanticHeapFailure(
                         ir.view().expression.constantHeap());
                 if (viewFailure != null) return disabled(true, "VIEW constants contain " + viewFailure);
-            }
-            if (!unified && ir.hostActionPropertyOrdinals().length != 0) {
-                return disabled(true, "an action property still requires host evaluation");
             }
             final String initialFailure = CheckedValueEncoder
                     .exactSemanticHeapFailure(initial.heap);
@@ -119,38 +113,17 @@ final class GpuCheckedSemanticDescriptor {
                 return disabled(true, symmetry.failure);
             }
 
-            final Invariants invariants = unified
-                    ? new Invariants(ir.invariantOrdinals(), SNAPSHOT_NONE, -1, -1, null)
-                    : invariants(tool, ir, initial);
-            if (invariants.failure != null) {
-                return disabled(true, invariants.failure);
-            }
-
             final boolean gpuLabels = ir.hostActionPropertyOrdinals().length == 0
                     && ir.supportsCompactLiveness() && ir.hasGpuLivenessActionLabels()
                     && ir.hasGpuLivenessStateLabels()
                     && !"cpu".equalsIgnoreCase(System.getProperty(
                             "tlc.gpu.checked.live.labels", "auto"));
-            if (unified && plan.requirements().contains(Requirement.LIVENESS)) {
+            if (plan.requirements().contains(Requirement.LIVENESS)) {
                 if (liveCheck == null || !liveCheck.supportsUnifiedGpuEdges()) {
                     return disabled(true, "liveness checker cannot consume canonical-ID edges");
                 }
                 if (!Boolean.parseBoolean(System.getProperty("tlc.gpu.checked.live.direct", "true"))) {
                     return disabled(true, "unified liveness requires direct canonical-ID CSR");
-                }
-            } else if (plan.requirements().contains(Requirement.LIVENESS)) {
-                if (!Boolean.parseBoolean(System.getProperty("tlc.gpu.checked.live.direct", "true"))
-                        || !Boolean.parseBoolean(System.getProperty("tlc.gpu.checked.live.gpu.trim", "true"))) {
-                    return disabled(true, "GPU semantic liveness requires direct CSR and GPU trim");
-                }
-                if (liveCheck == null || !liveCheck.supportsGpuCsrEdges()) {
-                    return disabled(true, "liveness checker cannot consume compact CSR");
-                }
-                if (!ir.supportsCompactLiveness()
-                        || !ir.hasGpuLivenessActionLabels()
-                        || !ir.hasGpuLivenessStateLabels()) {
-                    return disabled(true,
-                            "liveness action/state/tableau labels are not fully compiled");
                 }
             }
 
@@ -176,20 +149,15 @@ final class GpuCheckedSemanticDescriptor {
                             symmetry.modelCount, symmetry.count,
                             symmetry.map, modelStringIds, modelTypes,
                             strings.ids, strings.tokens, strings.offsets,
-                            strings.chars, invariants.compiledOrdinals,
-                            invariants.snapshotOrdinal,
-                            invariants.opsVariable,
-                            invariants.noValModelIndex);
-            descriptor.unified = unified;
+                            strings.chars, ir.invariantOrdinals(), SNAPSHOT_NONE, -1, -1);
+            descriptor.unified = true;
             descriptor.identity = plan.identity();
             descriptor.gpuLivenessLabels = gpuLabels;
-            if (unified) {
-                descriptor.hostInvariantOrdinals = hostInvariantOrdinals(
-                        tool.getInvariants().length, invariants.compiledOrdinals);
-                if (!Arrays.equals(hostInvariantOrdinals(tool.getImpliedActions().length,
-                        ir.actionPropertyOrdinals()), ir.hostActionPropertyOrdinals())) {
-                    return disabled(true, "action-property placement is incomplete or overlapping");
-                }
+            descriptor.hostInvariantOrdinals = hostInvariantOrdinals(
+                    tool.getInvariants().length, ir.invariantOrdinals());
+            if (!Arrays.equals(hostInvariantOrdinals(tool.getImpliedActions().length,
+                    ir.actionPropertyOrdinals()), ir.hostActionPropertyOrdinals())) {
+                return disabled(true, "action-property placement is incomplete or overlapping");
             }
             descriptor.gpuActionPropertyOrdinals = ir.actionPropertyOrdinals();
             descriptor.hostActionPropertyOrdinals = ir.hostActionPropertyOrdinals();
@@ -267,66 +235,6 @@ final class GpuCheckedSemanticDescriptor {
         return new Symmetry(modelCount, rows.size(), flat, null);
     }
 
-    private static Invariants invariants(final ITool tool,
-            final GpuCheckedTlaSuccessorIR ir,
-            final CheckedValueEncoder.EncodedSemanticState initial) {
-        final Action[] configured = tool.getInvariants();
-        final int[] compiled = ir.invariantOrdinals();
-        final boolean[] covered = new boolean[configured.length];
-        for (int ordinal : compiled) {
-            if (ordinal < 0 || ordinal >= configured.length
-                    || covered[ordinal]) {
-                return Invariants.failed("invalid compiled invariant ordinal "
-                        + ordinal);
-            }
-            covered[ordinal] = true;
-        }
-        int snapshot = SNAPSHOT_NONE;
-        for (int ordinal = 0; ordinal < configured.length; ordinal++) {
-            if (covered[ordinal]) continue;
-            final String name = configured[ordinal].getName().toString();
-            if (!"SnapshotIsolation".equals(name) || snapshot >= 0) {
-                return Invariants.failed("invariant " + name
-                        + " is neither Extended-IR compiled nor the exact "
-                        + "SnapshotIsolation specialization");
-            }
-            snapshot = ordinal;
-        }
-        int ops = -1;
-        int noVal = -1;
-        if (snapshot >= 0) {
-            final String proofFailure = GpuCheckedSemanticSpecializations.trustedKvsnapFailure(tool);
-            if (proofFailure != null) return Invariants.failed(proofFailure);
-            if (configured[snapshot].pred.getTreeNode() == null
-                    || !"CC!SnapshotIsolation(InitialState,Range(ops))".equals(
-                        configured[snapshot].pred.getTreeNode().getHumanReadableImage())) {
-                return Invariants.failed("SnapshotIsolation is not the specialized KVsnap predicate");
-            }
-            for (int i = 0; i < initial.variableNames.length; i++) {
-                if ("ops".equals(initial.variableNames[i])) {
-                    ops = i;
-                    break;
-                }
-            }
-            if (ops < 0) {
-                return Invariants.failed(
-                        "SnapshotIsolation specialization requires state variable ops");
-            }
-            for (int i = 0; i < ModelValue.mvs.length; i++) {
-                final ModelValue model = ModelValue.mvs[i];
-                if (model != null && "NoVal".equals(model.val.toString())) {
-                    noVal = i;
-                    break;
-                }
-            }
-            if (noVal < 0) {
-                return Invariants.failed(
-                        "SnapshotIsolation specialization requires model value NoVal");
-            }
-        }
-        return new Invariants(compiled, snapshot, ops, noVal, null);
-    }
-
     private static GpuCheckedSemanticDescriptor disabled(
             final boolean requested, final String reason) {
         final GpuCheckedSemanticDescriptor descriptor =
@@ -338,17 +246,11 @@ final class GpuCheckedSemanticDescriptor {
         return descriptor;
     }
 
-    static GpuCheckedSemanticDescriptor runtimeFallback(final String reason) {
-        return disabled(true, reason == null ? "GPU semantic runtime unavailable"
-                : reason);
-    }
-
     private void report() {
         if (!requested && !Boolean.getBoolean(
                 GpuCheckedExecutionPlan.REPORT_PROPERTY)) return;
         if (requested) {
-            System.out.println("GPU semantic backend: requested="
-                    + (GpuCheckedExecutionPlan.isUnifiedRequested() ? "unified" : "gpu") + ", enabled="
+            System.out.println("GPU semantic backend: requested=unified, enabled="
                     + enabled + (enabled
                             ? ", permutations=" + permutationCount
                                     + ", modelValues=" + modelCount
@@ -362,8 +264,7 @@ final class GpuCheckedSemanticDescriptor {
                                     + ", identity=GPU-semantic-visited, identityMode=" + identity.option
                                     + ", snapshotIsolation="
                                     + (snapshotInvariantOrdinal >= 0)
-                            : (GpuCheckedExecutionPlan.isUnifiedRequested()
-                                    ? ", rejected=" : ", fallback=") + fallbackReason));
+                            : ", rejected=" + fallbackReason));
         }
     }
 
@@ -435,25 +336,4 @@ final class GpuCheckedSemanticDescriptor {
         }
     }
 
-    private static final class Invariants {
-        private final int[] compiledOrdinals;
-        private final int snapshotOrdinal;
-        private final int opsVariable;
-        private final int noValModelIndex;
-        private final String failure;
-
-        private Invariants(final int[] compiledOrdinals,
-                final int snapshotOrdinal, final int opsVariable,
-                final int noValModelIndex, final String failure) {
-            this.compiledOrdinals = compiledOrdinals;
-            this.snapshotOrdinal = snapshotOrdinal;
-            this.opsVariable = opsVariable;
-            this.noValModelIndex = noValModelIndex;
-            this.failure = failure;
-        }
-
-        private static Invariants failed(final String reason) {
-            return new Invariants(new int[0], SNAPSHOT_NONE, -1, -1, reason);
-        }
-    }
 }

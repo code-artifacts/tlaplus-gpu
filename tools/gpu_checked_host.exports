@@ -1,4 +1,0 @@
-{
-    global: Java_tlc2_tool_gpu_GPUCheckedHostKernel_*;
-    local: *;
-};

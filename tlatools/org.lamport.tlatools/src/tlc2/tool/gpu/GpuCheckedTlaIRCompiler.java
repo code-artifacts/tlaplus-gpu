@@ -121,6 +121,55 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         return compile(tool, context, vars, expr, new GpuCheckedTlaIR.LocalSlots());
     }
 
+    static GpuCheckedTlaIR compileOrderedInvariant(final ITool tool, final Context context,
+            final OpDeclNode[] vars, final SemanticNode expr, final List<Action> earlier,
+            final int ordinal) {
+        final GpuCheckedTlaIRCompiler compiler = new GpuCheckedTlaIRCompiler(tool, context, vars);
+        compiler.builder.foldPredicateConstants = true;
+        if (semanticExtensionsEnabled() && GpuCheckedInvariantReuse.enabled()) {
+            compiler.builder.memoLabel = Integer.toString(ordinal);
+        }
+        // Only replace the leading, parameterless conjunct in the same lexical
+        // context. The ordered invariant loop stops on the first false or error.
+        SemanticNode first = null;
+        ExprOrOpArgNode[] args = null;
+        if (expr instanceof OpApplNode) {
+            final OpApplNode node = (OpApplNode) expr;
+            final int op = BuiltInOPs.getOpCode(node.getOperator().getName());
+            if (op == OPCODE_cl || op == OPCODE_land) args = node.getArgs();
+        }
+        if (args != null && args.length > 1 && args[0] instanceof OpApplNode) {
+            final OpApplNode call = (OpApplNode) args[0];
+            if (call.getArgs().length == 0 && call.getOperator() instanceof OpDefNode
+                    && tool.lookup(call.getOperator(), context, false) instanceof OpDefNode) {
+                first = ((OpDefNode) tool.lookup(call.getOperator(), context, false)).getBody();
+            }
+        }
+        boolean known = false;
+        for (final Action previous : earlier) {
+            if (previous.con == context && previous.pred == first) known = true;
+        }
+        if (known) compiler.compileShortCircuit(java.util.Arrays.copyOfRange(args, 1, args.length), true);
+        else compiler.compileExpr(expr);
+        compiler.builder.emit(GpuCheckedTlaIR.OP_RETURN);
+        final GpuCheckedTlaIR invariant = compiler.builder.build();
+        final long[] program = invariant.program();
+        // A standalone function membership check has no consumer of its
+        // temporary local. Keep the tested function on the operand stack.
+        if (semanticExtensionsEnabled() && program.length == 14
+                && program[2] == GpuCheckedTlaIR.OP_SAVE_LOCAL
+                && program[4] == GpuCheckedTlaIR.OP_LOAD_LOCAL
+                && program[3] == program[5]) {
+            final long[] direct = new long[10];
+            System.arraycopy(program, 0, direct, 0, 2);
+            System.arraycopy(program, 6, direct, 2, 8);
+            if (GpuCheckedTlaIR.incrementalFunctionInvariant(direct, 0, direct.length)) {
+                return new GpuCheckedTlaIR(direct, invariant.constantHeap(), invariant.variableNames());
+            }
+        }
+        return invariant;
+    }
+
     static GpuCheckedTlaIR compileStatePredicate(final ITool tool,
             final Context context, final OpDeclNode[] vars,
             final SemanticNode expr, final boolean negate) {
@@ -267,7 +316,10 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
             throw unsupported("null expression");
         }
         if (expr.getKind() == ASTConstants.OpApplKind) {
+            final int start = builder.currentOffset();
             compileOpAppl((OpApplNode) expr);
+            if (builder.foldPredicateConstants) builder.foldLiteralConstructor(start);
+            builder.memoRegion(start);
             return;
         }
         if (expr.getKind() == ASTConstants.LetInKind) {
@@ -656,6 +708,16 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         }
         if (op.getKind() == ASTConstants.UserDefinedOpKind) {
             final Object resolved = tool.lookup(op, context, false);
+            // TLC resolves unary minus (-.) through the standard Integers override.
+            // OP_NEG preserves its integer type and overflow checks.
+            if (resolved instanceof MethodValue
+                    && ((MethodValue) resolved).getMethod().getDeclaringClass() == tlc2.module.Integers.class
+                    && "Neg".equals(((MethodValue) resolved).getMethod().getName())) {
+                requireArity(args, 1, "-.");
+                compileExpr(args[0]);
+                builder.emit(GpuCheckedTlaIR.OP_NEG);
+                return;
+            }
             final boolean sequenceDefinition = resolved instanceof MethodValue
                     && ((MethodValue) resolved).getMethod().getDeclaringClass() == tlc2.module.Sequences.class
                     && ((MethodValue) resolved).getMethod().getName().equals(opName)
@@ -988,6 +1050,13 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
     }
 
     private void compileMembership(final SemanticNode element, final SemanticNode set) {
+        final SemanticNode base = invariantPowersetBase(set);
+        if (base != null) {
+            compileExpr(element);
+            compileExpr(base);
+            builder.emit(GpuCheckedTlaIR.OP_POWERSET_MEMBER);
+            return;
+        }
         if (!hasStructuredMembershipSet(set)) {
             compileExpr(element);
             compileExpr(set);
@@ -1010,6 +1079,14 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
         final int end = builder.currentOffset();
         builder.patchOperand(begin, packLoop(elementSlot, end));
         builder.patchOperand(next, bodyStart);
+    }
+
+    private SemanticNode invariantPowersetBase(final SemanticNode set) {
+        if (!semanticExtensionsEnabled() || !builder.foldPredicateConstants
+                || !(set instanceof OpApplNode)) return null;
+        final OpApplNode application = (OpApplNode) set;
+        return BuiltInOPs.getOpCode(application.getOperator().getName()) == OPCODE_subset
+                && application.getArgs().length == 1 ? application.getArgs()[0] : null;
     }
 
     private boolean hasStructuredMembershipSet(final SemanticNode set) {
@@ -1038,7 +1115,8 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
                     userOperatorBody(appl));
         }
         final int opcode = BuiltInOPs.getOpCode(op.getName());
-        if (opcode == OPCODE_sof || opcode == OPCODE_sor) return true;
+        if (opcode == OPCODE_sof || opcode == OPCODE_sor
+                || invariantPowersetBase(set) != null) return true;
         if (opcode == OPCODE_cup) {
             for (ExprOrOpArgNode arg : appl.getArgs()) {
                 if (hasStructuredMembershipSet(arg)) return true;
@@ -1048,6 +1126,13 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
     }
 
     private void compileMembershipAgainstLocal(final int elementSlot, final SemanticNode set) {
+        final SemanticNode base = invariantPowersetBase(set);
+        if (base != null) {
+            builder.emit(GpuCheckedTlaIR.OP_LOAD_LOCAL, elementSlot);
+            compileExpr(base);
+            builder.emit(GpuCheckedTlaIR.OP_POWERSET_MEMBER);
+            return;
+        }
         if (set.getKind() == ASTConstants.SubstInKind) {
             final SubstInNode subst = (SubstInNode) set;
             compilerWithSubstitutions(subst.getSubsts())
@@ -1095,8 +1180,10 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
                 requireArity(args, 2, "set of functions");
                 builder.emit(GpuCheckedTlaIR.OP_LOAD_LOCAL, elementSlot);
                 compileExpr(args[0]);
-                compileExpr(args[1]);
-                builder.emit(GpuCheckedTlaIR.OP_FCN_SET_MEMBER);
+                final SemanticNode rangeBase = invariantPowersetBase(args[1]);
+                compileExpr(rangeBase != null ? rangeBase : args[1]);
+                builder.emit(rangeBase != null ? GpuCheckedTlaIR.OP_FCN_POWERSET_MEMBER
+                        : GpuCheckedTlaIR.OP_FCN_SET_MEMBER);
                 return;
             }
             if (opcode == OPCODE_sor) {

@@ -16,7 +16,6 @@ public final class GpuCheckedAutoFrontier {
     private static GpuCheckedSemanticDescriptor semanticDescriptor;
     private static long initialStates;
     private static long[] lastStats = new long[12];
-    private static FPSet fpSet;
     private static ILiveCheck liveCheck;
 
     private GpuCheckedAutoFrontier() {
@@ -54,13 +53,8 @@ public final class GpuCheckedAutoFrontier {
         semanticDescriptor = null;
         initialStates = 0L;
         lastStats = new long[12];
-        fpSet = modelFPSet;
         liveCheck = modelLiveCheck;
-        if (GpuCheckedExecutionPlan.isGpuSemanticBackendRequested()) {
-            GpuCheckedSemanticRuntime.beginInitialization();
-        } else {
-            GpuCheckedSemanticRuntime.reset();
-        }
+        GpuCheckedSemanticRuntime.beginInitialization();
     }
 
     public static void appendInitial(final TLCState state) {
@@ -70,78 +64,7 @@ public final class GpuCheckedAutoFrontier {
         final CheckedValueEncoder.EncodedSemanticState encoded =
                 CheckedValueEncoder.encodeSemanticState(state);
         if (initialStates == 0L) {
-            if (GpuCheckedExecutionPlan.isUnifiedRequested()) {
-                initializeUnified(state, encoded);
-                initialStates++;
-                return;
-            }
-            final GpuCheckedTlaSuccessorIR baselineIR =
-                    GpuCheckedTlaSuccessorCompiler.compileActions(
-                    tool, state, tool.getActions(), tool.getInvariants(),
-                    tool.getImpliedActions(), liveCheck);
-            ir = baselineIR;
-            final boolean semanticRequested = GpuCheckedExecutionPlan
-                    .isGpuSemanticBackendRequested();
-            if (semanticRequested) {
-                try {
-                    final GpuCheckedTlaSuccessorIR semanticIR =
-                            GpuCheckedTlaSuccessorCompiler.compileActions(
-                                tool, state, tool.getActions(),
-                                tool.getInvariants(), tool.getImpliedActions(),
-                                liveCheck, true);
-                    final GpuCheckedSemanticDescriptor semanticProof =
-                            GpuCheckedSemanticDescriptor.select(tool, plan,
-                                    semanticIR, encoded, liveCheck);
-                    if (semanticProof.enabled()) ir = semanticIR;
-                    semanticDescriptor = semanticProof;
-                    if (!semanticProof.enabled()) {
-                        GpuCheckedSemanticRuntime.fallback(
-                                semanticProof.fallbackReason());
-                    }
-                } catch (RuntimeException semanticCompileFailure) {
-                    ir = baselineIR;
-                    semanticDescriptor = GpuCheckedSemanticDescriptor
-                            .runtimeFallback("semantic IR compilation failed: "
-                                    + semanticCompileFailure.getMessage());
-                    GpuCheckedSemanticRuntime.fallback(
-                            semanticDescriptor.fallbackReason());
-                }
-            } else {
-                semanticDescriptor = GpuCheckedSemanticDescriptor.select(tool,
-                        plan, baselineIR, encoded, liveCheck);
-            }
-            if (semanticRequested && !semanticDescriptor.enabled()) {
-                restoreBaselineLivenessLabels(state);
-            }
-            try {
-                GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
-                        encoded.heap.length + ir.constantHeap().length, ir,
-                        plan, semanticDescriptor);
-                GpuTlaCheckedFrontier.configureSemanticChecks(
-                        tool, plan, fpSet, liveCheck, ir,
-                        semanticDescriptor);
-                GpuTlaCheckedFrontier.loadInitial(encoded, state, ir);
-                if (semanticDescriptor.enabled()) {
-                    GpuCheckedSemanticRuntime.activate();
-                }
-            } catch (RuntimeException | UnsatisfiedLinkError runtimeFailure) {
-                if (plan.usesFingerprintPresort() || !semanticDescriptor.enabled()) throw runtimeFailure;
-                GpuCheckedSemanticRuntime.fallback(
-                        "GPU semantic initialization failed: "
-                                + runtimeFailure.getMessage());
-                ir = baselineIR;
-                semanticDescriptor = GpuCheckedSemanticDescriptor
-                        .runtimeFallback("GPU semantic initialization failed: "
-                                + runtimeFailure.getMessage());
-                restoreBaselineLivenessLabels(state);
-                GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
-                        encoded.heap.length + ir.constantHeap().length, ir,
-                        plan, semanticDescriptor);
-                GpuTlaCheckedFrontier.configureSemanticChecks(
-                        tool, plan, fpSet, liveCheck, ir,
-                        semanticDescriptor);
-                GpuTlaCheckedFrontier.loadInitial(encoded, state, ir);
-            }
+            initializeUnified(state, encoded);
         } else {
             GpuTlaCheckedFrontier.appendInitial(encoded, ir);
         }
@@ -161,7 +84,6 @@ public final class GpuCheckedAutoFrontier {
             if (liveCheck != null && !semanticDescriptor.gpuLivenessLabels()) {
                 liveCheck.setGpuProvenFalseActionLabels(0L);
             }
-            GpuCheckedSemanticRuntime.configureUnified(true);
             GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
                     encoded.heap.length + ir.constantHeap().length, ir, plan, semanticDescriptor);
             GpuTlaCheckedFrontier.configureSemanticChecks(tool, plan, null, liveCheck, ir, semanticDescriptor);
@@ -170,15 +92,6 @@ public final class GpuCheckedAutoFrontier {
         } catch (RuntimeException | UnsatisfiedLinkError failure) {
             GpuCheckedSemanticRuntime.fail("unified initialization failed: " + failure.getMessage());
             throw failure;
-        }
-    }
-
-    private static void restoreBaselineLivenessLabels(final TLCState state) {
-        // Semantic compilation can update LiveCheck's discharged action masks.
-        // A rejected descriptor must restore the masks from the selected IR.
-        if (liveCheck != null) {
-            GpuCheckedTlaSuccessorCompiler.compileActions(tool, state,
-                    tool.getActions(), tool.getInvariants(), tool.getImpliedActions(), liveCheck);
         }
     }
 
@@ -263,9 +176,7 @@ public final class GpuCheckedAutoFrontier {
     }
 
     public static String backendName() {
-        if (semanticDescriptor != null && semanticDescriptor.unified()) return "CHECKED_AUTO_UNIFIED";
-        return semanticDescriptor != null && semanticDescriptor.enabled()
-                ? "CHECKED_AUTO_GPU_SEMANTIC" : "CHECKED_AUTO";
+        return "CHECKED_AUTO_UNIFIED";
     }
 
     public static boolean usesGpuSemanticBackend() {

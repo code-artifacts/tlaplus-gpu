@@ -14,39 +14,16 @@ public class GpuCheckedSemanticRuntimeTest {
     }
 
     @Test
-    public void fallbackIsAllowedBeforeAnyGpuStateIsAccepted() {
+    public void failedInitializationCannotPublishAnActiveBackend() {
         GpuCheckedSemanticRuntime.beginInitialization();
-        GpuCheckedSemanticRuntime.fallback("unsupported tableau");
+        GpuCheckedSemanticRuntime.fail("unsupported tableau");
         assertFalse(GpuCheckedSemanticRuntime.isActive());
-        assertEquals(GpuCheckedSemanticRuntime.State.FALLBACK, GpuCheckedSemanticRuntime.state());
-        assertEquals("unsupported tableau", GpuCheckedSemanticRuntime.reason());
-    }
-
-    @Test
-    public void activeGpuSemanticsCannotSilentlyFallBack() {
-        GpuCheckedSemanticRuntime.beginInitialization();
-        GpuCheckedSemanticRuntime.activate();
-        try {
-            GpuCheckedSemanticRuntime.fallback("capacity");
-            fail("active visited must not be replaced by another backend");
-        } catch (IllegalStateException expected) {
-            assertEquals(GpuCheckedSemanticRuntime.State.ACTIVE, GpuCheckedSemanticRuntime.state());
-        }
-        GpuCheckedSemanticRuntime.fail("SCC witness exceeds capacity");
-        assertEquals(GpuCheckedSemanticRuntime.State.FAILED, GpuCheckedSemanticRuntime.state());
-        assertEquals("SCC witness exceeds capacity", GpuCheckedSemanticRuntime.reason());
         try {
             GpuCheckedSemanticRuntime.activate();
-            fail("failed execution cannot resume with partially committed state");
+            fail("failed backend reactivated");
         } catch (IllegalStateException expected) {
             assertEquals(GpuCheckedSemanticRuntime.State.FAILED, GpuCheckedSemanticRuntime.state());
-        }
-        try {
-            GpuCheckedSemanticRuntime.fallback("host retry");
-            fail("a failed GPU run cannot be reported as a host fallback");
-        } catch (IllegalStateException expected) {
-            assertEquals(GpuCheckedSemanticRuntime.State.FAILED, GpuCheckedSemanticRuntime.state());
-            assertEquals("SCC witness exceeds capacity", GpuCheckedSemanticRuntime.reason());
+            assertEquals("unsupported tableau", GpuCheckedSemanticRuntime.reason());
         }
     }
 

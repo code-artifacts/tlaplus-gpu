@@ -62,7 +62,6 @@ public class GpuCheckedUnifiedDeviceTest {
             if (live != null) live.close();
         } finally {
             GpuCheckedSemanticRuntime.reset();
-            GpuCheckedNativeBackend.select(false);
             for (Map.Entry<String, String> property : previous.entrySet()) {
                 if (property.getValue() == null) System.clearProperty(property.getKey());
                 else System.setProperty(property.getKey(), property.getValue());
@@ -120,7 +119,7 @@ public class GpuCheckedUnifiedDeviceTest {
             fail("GPU invariant was omitted");
         } catch (RuntimeException expected) {
             assertTrue(expected.getMessage(), expected.getMessage().contains("invariant"));
-            assertTrue(GpuCheckedNativeBackend.usesSemanticLibrary());
+            assertTrue(GpuCheckedAutoFrontier.usesGpuSemanticBackend());
             assertEquals(GpuCheckedSemanticRuntime.State.FAILED, GpuCheckedSemanticRuntime.state());
         }
     }

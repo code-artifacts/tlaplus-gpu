@@ -33,9 +33,9 @@ def sha256(path):
 
 
 def gpu_probe():
-    result = {"CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "1")}
+    result = {"CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "0")}
     try:
-        cuda = ctypes.CDLL("/usr/local/cuda-12.4/lib64/libcudart.so")
+        cuda = ctypes.CDLL("/usr/local/cuda/lib64/libcudart.so")
         count = ctypes.c_int()
         status = cuda.cudaGetDeviceCount(ctypes.byref(count))
         result.update(cuda_status=status, device_count=count.value)
@@ -52,7 +52,7 @@ def gpu_probe():
 
 
 def artifacts(args, mode):
-    if mode in ("cpu", "host", "gpu"):
+    if mode in ("host", "gpu"):
         library = args.old_root
         jar = library / "tlatools/org.lamport.tlatools/dist/tla2tools.jar"
     elif mode == "unified-before":
@@ -159,7 +159,7 @@ def run_one(args, model, mode, repeat, probe):
     # Implicit JVM options could silently change one of the checked responsibilities.
     for key in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
         environment.pop(key, None)
-    environment["LD_LIBRARY_PATH"] = "/usr/local/cuda-12.4/lib64:{}:{}".format(
+    environment["LD_LIBRARY_PATH"] = "/usr/local/cuda/lib64:{}:{}".format(
         library, environment.get("LD_LIBRARY_PATH", ""))
     metadata = {"argv": argv, "cwd": str(REPO / "experiment/simple" / model),
                 "environment": {key: environment[key] for key in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES")},
@@ -243,9 +243,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--old-root", type=Path, default=BASELINE / "old")
     parser.add_argument("--before-root", type=Path, default=BASELINE / "unified-before")
-    parser.add_argument("--java", type=Path, default=Path("/usr/local/jdk/jdk-12/bin/java"))
+    parser.add_argument("--java", type=Path, default=Path("/usr/bin/java"))
     parser.add_argument("--models", default=",".join(MODELS))
-    parser.add_argument("--modes", default=",".join(MODES))
+    parser.add_argument("--modes", default="cpu,unified")
     parser.add_argument("--resources", choices=("original", "compact"), default="original")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=600)
@@ -258,7 +258,7 @@ def main():
     args.output = args.output.resolve()
     args.old_root, args.before_root = args.old_root.resolve(), args.before_root.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
-    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
     probe = gpu_probe()
     (args.output / "gpu-probe.json").write_text(json.dumps(probe, indent=2) + "\n")
     (args.output / "settings.json").write_text(json.dumps({

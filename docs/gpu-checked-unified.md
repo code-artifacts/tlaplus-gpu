@@ -1,7 +1,6 @@
 # Unified checked GPU execution
 
-Implemented on the restored `b0a809a-checked-semantic` working tree, 2026-10-21.
-The Git HEAD is still `b0a809a`; this document describes uncommitted changes.
+The repository entry point is `./tlc-gpu MODEL.tla [CONFIG.cfg]`. It launches the checked L20 package in `tlc-gpu-l20/`. The historical GENERIC expansion engine has a separate entry point, `./dist/generic-l20/tlc-generic`.
 
 ## Selection
 
@@ -13,17 +12,7 @@ The Git HEAD is still `b0a809a`; this document describes uncommitted changes.
 -Dtlc.gpu.generic.execution.report=true
 ```
 
-`unified` is now the default semantic backend inside `checked-auto`. The global
-execution-profile default remains `legacy-fast`, so selecting `checked-auto`
-is necessary. Existing explicit `semantic.backend=host` or `gpu` settings still
-select the old compatibility paths; remove or change them to use unified.
-Resource settings for GPU memory and segment sizes remain necessary.
-
-Unified loads `libtlc_gpu_checked_semantic.so` through `GPUCheckedKernel` and
-the existing JNI facade. It incorporates generic CPU checks from host mode;
-it does not load and run both native backends. `libtlc_gpu_checked_host.so`
-remains for compatibility, and `libtlc_gpu.so` remains the legacy backend.
-The old ambiguous `libtlc_gpu_checked.so` is not a unified dependency.
+The L20 launcher selects `checked-auto` and `unified` explicitly. A raw Java invocation with GPU enabled defaults to the historical `legacy-fast` profile. Checked execution accepts the `unified` semantic backend and loads `libtlc_gpu_checked_semantic.so` through `GPUCheckedKernel`. The unified plan assigns supported successor checks to the device and remaining eligible checks to the CPU. The GENERIC expansion engine uses `libtlc_gpu.so`.
 
 ## Architecture
 
@@ -97,6 +86,24 @@ Initial invariants are checked by TLC only; they are not rerun on initial GPU
 loading. The GPU may check the same invariant on multiple generated candidates
 that lead to one visited state; this is not a second CPU pass.
 
+### Reuse of successor invariant results
+
+Set `-Dtlc.gpu.checked.visited.resume=true` with `checked-auto`, `unified`,
+`gpu-segmented` and `legacy64` for models without `VIEW` or `SYMMETRY`.
+The default is `false`. The option uses the existing legacy64 assumption
+that matching fingerprints represent the same state.
+
+A published state ID certifies that the GPU invariants passed. A candidate
+that finds an empty slot records its probe position and checks its GPU
+invariants. Publication starts only after the checks pass. If a competing
+thread previously occupied that slot, probing continues from the recorded
+position. Each transition still contributes to deadlock detection and
+receives its configured action and liveness checks.
+
+For a separate diagnostic build, define `TLC_VISITED_DIAGNOSTICS` and
+`TLC_INVARIANT_DIAGNOSTICS` to collect cumulative `VISITED_PROBE` and
+`INV_CALL` counts. Use a regular build for elapsed-time comparisons.
+
 For CPU liveness labels, native liveness expression evaluation is disabled
 entirely. No partial GPU label mask is combined with a second CPU evaluation.
 The CPU builder preserves distinct parallel edges and action masks even when
@@ -154,11 +161,10 @@ edge payloads and host work, and canonicalization can remain expensive.
 
 ## Build and Validation
 
-Rebuild the JAR using `tlatools/org.lamport.tlatools/customBuild.xml` with JDK
-11 or newer and rebuild the selected native library with:
+Build an independent JAR and L20 CUDA library from the working tree with JDK 17, Ant and CUDA Toolkit:
 
 ```sh
-bash tools/build_gpu_checked_libraries.sh semantic
+./tools/build_gpu_l20.sh /tmp/tlc-gpu-l20-new
 ```
 
 Relevant new tests are `GpuCheckedUnifiedTest`, `GpuHostCsrBuilderTest`, and
@@ -168,17 +174,12 @@ parallel action masks and mandatory stuttering. Device tests additionally
 cover multi-init symmetry, mixed checks, terminal empty edges, CPU labels/SCC,
 and host/device invariant failure. Enable device tests with
 `-Dtlc.gpu.checked.test.device=true`, run them in a separate JVM with the
-JUnit test classpath, and provide `-Djava.library.path=/root/tlaplus-gpu`.
+JUnit test classpath, and point `java.library.path` at the rebuilt package's `lib` directory.
 
-The implementation host cannot communicate with the NVIDIA driver.
-Compilation and CPU tests can run here; device execution, numerical results
-and performance comparisons must still be verified on a working GPU host.
-The existing CPU liveness regression oracles cover CoffeeCan and Dijkstra.
-Use `tools/validate_gpu_semantic.sh unified OUTPUT_DIR` for an actual model
-run with layer fingerprint dumps; `all` compares CPU, host, GPU and unified.
-Dumping every layer adds overhead and is for correctness comparison.
+Use `bash tools/validate_gpu_semantic.sh all OUTPUT_DIR` to compare CPU and unified canonical BFS layers. Layer dumps add I/O and are intended for correctness checks.
 
-Validation recorded on 2026-10-21:
+## Historical validation (2026-10-21)
+
 
 - Fresh JDK 12 / Java 11-target JAR build: passed. Installed at
   `tlatools/org.lamport.tlatools/dist/tla2tools.jar`.

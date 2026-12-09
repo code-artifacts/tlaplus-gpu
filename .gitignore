@@ -42,3 +42,10 @@ Debug05SimTest.bin
 tlatools/org.lamport.tlatools/test-model/test.out
 .tlacache/
 .Rproj.user
+
+# Distributable GPU runtime bundles
+!/tlc-gpu-l20/lib/tla2tools.jar
+!/dist/
+/dist/*
+!/dist/generic-l20/
+!/dist/generic-l20/tla2tools.jar

@@ -1,0 +1,74 @@
+name	arm	model	profile	depth	ok	exit	tlc_seconds	wall	peak_device_MiB	peak_words	fused_s	launches	segments	output_segments	retries
+final-all-1-base	base	all	False	0	True	0	659	659.8638238899875	24438	42454113				925	
+final-all-1-both	both	all	False	0	True	0	619	620.4293039350305	24506	108650034				395	
+final-all-2-base	base	all	False	0	True	0	666	666.8177339170361	24438	42142066				907	
+final-all-2-both	both	all	False	0	True	0	615	615.8704933749977	24506	108544909				380	
+final-all-3-base	base	all	False	0	True	0	661	661.974059454049	24438	42234748				901	
+final-all-3-both	both	all	False	0	True	0	620	621.4610186170321	24506	108598354				400	
+final-all-capacity	capacity	all	False	0	True	0	618	619.5107767239679	24506	108434410				388	
+final-all-layout	layout	all	False	0	True	0	1058	1058.8970424790168	24438	47236831				909	
+final-hold-mp-1-base	base	mp	False	12	True	0	4	5.329583410988562	24462	46924298				12	
+final-hold-mp-1-both	both	mp	False	12	True	0	4	5.327579485019669	24462	46925892				12	
+final-hold-mp-2-base	base	mp	False	12	True	0	4	5.326071148039773	24462	46924696				12	
+final-hold-mp-2-both	both	mp	False	12	True	0	4	5.3275015350664034	24462	46917719				12	
+final-hold-mp-profile	both	mp	True	12	True	0	4	5.327402807888575	24462	46921757	0.474885989	16	12	12	0
+final-hold-slush-1-base	base	slush	False	12	True	0	1	1.7938943119952455	24414	9619561				12	
+final-hold-slush-1-both	both	slush	False	12	True	0	1	1.785356123931706	24414	9617334				12	
+final-hold-slush-2-base	base	slush	False	12	True	0	1	1.7853661039844155	24414	9618200				12	
+final-hold-slush-2-both	both	slush	False	12	True	0	1	1.7942488039843738	24414	9618611				12	
+final-hold-slush-profile	both	slush	True	12	True	0	1	1.7966405429178849	24414	9615927	0.06603360100000001	16	12	12	0
+final-none-1-base	base	none	False	0	True	0	55	56.48481738800183	23284	42566138				904	
+final-none-1-both	both	none	False	0	True	0	41	42.594383075949736	23352	110246066				333	
+final-none-2-base	base	none	False	0	True	0	55	56.67697875993326	23284	44353803				944	
+final-none-2-both	both	none	False	0	True	0	41	42.36979047197383	23352	110268117				348	
+final-none-3-base	base	none	False	0	True	0	56	57.28906071302481	23284	43935432				951	
+final-none-3-both	both	none	False	0	True	0	41	42.52264437696431	23352	110125829				335	
+final-none-capacity	capacity	none	False	0	True	0	48	49.33405085897539	23352	109053003				406	
+final-none-layout	layout	none	False	0	True	0	49	50.4462791319238	23284	42916397				822	
+final-none-zero	zero	none	False	0	True	0	46	47.15677367406897	23480	159273495				275	
+final-prefix-all	both	all	True	12	True	0	6	6.6972282259957865	24408	58993850	4.7753060430000005	56	12	12	0
+final-prefix-none	both	none	True	12	True	0	1	2.136040579061955	23254	58797575	0.28719923	15	12	12	0
+final-profile-all-both	both	all	True	0	True	0	622	623.20063162304	24506	108429319	604.8679259220005	4268	415	389	0
+final-profile-none-both	both	none	True	0	True	0	41	42.377280791988596	23352	110106575	30.625652593000016	758	359	337	0
+fixture-dead	both	dead	False	0	True	255	0	1.4661351300310344	0	0					
+fixture-inv	both	inv	False	0	True	255	0	1.466291336924769	0	0					
+fixture-pass	both	pass	False	0	True	0	0	1.4661313890246674	0	11				0	
+full-all-1-base	base	all	False	0	True	0	667	668.3528621150181	24438	42346364				895	
+full-all-1-both	both	all	False	0	True	0	1020	1021.417981910985	24506	116934387				341	
+full-none-1-base	base	none	False	0	True	0	55	56.484550943016075	23284	44008918				931	
+full-none-1-both	both	none	False	0	True	0	42	42.84604091895744	23352	110120933				334	
+full-none-2-base	base	none	False	0	True	0	56	57.041964247007854	23284	43616676				955	
+full-none-2-both	both	none	False	0	True	0	41	42.47835341701284	23352	110125277				336	
+full-none-3-base	base	none	False	0	True	0	56	57.48908691806719	23284	43220541				907	
+full-none-3-both	both	none	False	0	True	0	41	42.474220038973726	23352	110009952				336	
+full-none-capacity	capacity	none	False	0	True	0	48	49.278073356021196	23352	112515730				429	
+full-none-layout	layout	none	False	0	True	0	49	50.078099096077494	23284	42868051				826	
+full-profile-all-base	base	all	True	0	True	0	668	669.0003709810553	24438	42171831	643.2283070199996	4602	1001	921	0
+full-profile-all-both	both	all	True	0	False	143	0	58.3560743679991	24506	115665152	49.10760137700001	284	21	24	0
+full-profile-none-base	base	none	True	0	True	0	55	56.17429518699646	23284	42229148	43.84566269000002	1206	996	915	0
+full-profile-none-both	both	none	True	0	True	0	42	42.79756433807779	23352	110043851	30.539228565000016	753	356	334	0
+holdout-mp-1-base	base	mp	False	12	True	0	4	5.377685075043701	24462	46925275				12	
+holdout-profile-slush-base	base	slush	True	12	True	0	1	1.7932660919614136	24414	9621207	0.068634657	16	12	12	0
+holdout-profile-slush-both	both	slush	True	12	True	0	1	1.798603563918732	24414	9616125	0.06952233599999999	16	12	12	0
+holdout-slush-1-base	base	slush	False	12	True	0	1	1.7850302569568157	24414	9619113				12	
+holdout-slush-1-both	both	slush	False	12	True	0	1	1.785072764963843	24414	9615705				12	
+holdout-slush-2-base	base	slush	False	12	True	0	1	1.7883529380196705	24414	9614676				12	
+holdout-slush-2-both	both	slush	False	12	True	0	1	1.7927821930497885	24414	9617526				12	
+memory-mcp	both	all	False	2	True	0	1	2.586787692969665	14240	4066				3	
+memory-table	both	pass	False	0	True	0	1	1.7851632609963417	14176	11				0	
+profile-all-base	base	all	True	12	True	0	6	6.6994133840780705	24406	40292632	4.8192838469999995	56	13	13	0
+profile-all-both	both	all	True	12	True	0	8	8.970025989925489	24408	58899348	7.056006184	56	12	12	0
+profile-all-capacity	capacity	all	True	12	True	0	6	6.698585666948929	24408	58999006	4.817701916	56	12	12	0
+profile-all-layout	layout	all	True	12	True	0	8	9.020921761053614	24406	40880105	7.123447692000001	56	13	13	0
+profile-all-switch-off	switch-off	all	True	12	True	0	5	6.6481674710521474	24406	40361664	4.751097613999999	56	13	13	0
+profile-all-zero	zero	all	True	12	True	0	6	6.748973308014683	24408	58994882	4.851376205	56	12	12	0
+profile-invonly-base	base	invonly	True	12	True	0	6	6.798258121008985	24406	40343773	4.887364509999999	56	13	13	0
+profile-invonly-both	both	invonly	True	12	True	0	8	8.870820336043835	24408	58897940	7.005850712	56	12	12	0
+profile-none-base	base	none	True	12	True	0	1	2.2860230109654367	23252	39385673	0.391880706	15	13	13	0
+profile-none-both	both	none	True	12	True	0	1	2.1366167080122977	23254	58795805	0.290316284	15	12	12	0
+profile-none-capacity	capacity	none	True	12	True	0	1	2.2356207070406526	23254	58888136	0.38134503399999997	15	12	12	0
+profile-none-layout	layout	none	True	12	True	0	1	2.1863879369338974	23252	40392849	0.289768483	15	13	13	0
+profile-none-switch-off	switch-off	none	True	12	True	0	1	2.236152164055966	23252	39353652	0.378374149	15	13	13	0
+profile-none-zero	zero	none	True	12	True	0	1	2.236266421037726	23254	58897585	0.379678682	15	12	12	0
+profile-type-base	base	type	True	12	True	0	2	3.2090768730267882	24406	39661590	1.3214285239999999	56	13	13	0
+profile-type-both	both	type	True	12	True	0	3	3.706269946997054	24408	58864607	1.824460889	56	12	12	0

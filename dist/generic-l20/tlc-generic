@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# < 1 || $# > 2 )) || [[ $1 != *.tla ]]; then
+    echo '用法: tlc-generic MODEL.tla [CONFIG.cfg]' >&2
+    exit 2
+fi
+model=$(realpath -e -- "$1")
+config=$(realpath -e -- "${2:-${1%.tla}.cfg}")
+bundle=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+(cd -- "$bundle" && sha256sum --check --strict --status build.sha256)
+run_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/tlc-generic.XXXXXXXX")
+cd -- "$run_dir"
+printf 'GENERIC 仅用于状态展开。成功退出不能证明后继不变量成立或无死锁。\n运行日志 %s/run.log\n' "$PWD"
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-0}
+export LD_LIBRARY_PATH="$bundle:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+java -Xms256m -Xmx4g -XX:+UseParallelGC \
+    "-Djava.library.path=$bundle" "-Djava.io.tmpdir=$PWD" -Xlog:library=debug:file=library.log \
+    -Dtlc2.TLCGlobals.useGPU=true -Dtlc.gpu.generic.force=true \
+    -Dtlc.gpu.generic.frontier=gpu-segmented -Dtlc.gpu.generic.drain=false \
+    -Dtlc.gpu.generic.hash.capacity="${TLC_GPU_HASH_CAPACITY:-2097152}" \
+    -Dtlc.gpu.generic.heap.extra.words=268435456 -Dtlc.gpu.generic.max.states=131072 \
+    -Dtlc.gpu.generic.frontier.segment.max.states=131072 \
+    -Dtlc.gpu.generic.gpu.segment.accepted.max.states=524288 \
+    -Dtlc.gpu.generic.gpu.segment.output.max.states=131072 \
+    -jar "$bundle/tla2tools.jar" -noGenerateSpecTE -workers 1 -fp 80 \
+    -seed -4330492216481199137 -checkpoint 0 -metadir "$PWD/states" \
+    -config "$config" -modelcheck "$model" 2>&1 | tee run.log

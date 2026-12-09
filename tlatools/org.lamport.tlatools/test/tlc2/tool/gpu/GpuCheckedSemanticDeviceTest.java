@@ -45,7 +45,7 @@ public class GpuCheckedSemanticDeviceTest {
         final String previousUserDir = ToolIO.getUserDir();
         try {
             set(previous, GpuCheckedExecutionPlan.PROFILE_PROPERTY, Profile.CHECKED_AUTO.toString());
-            set(previous, GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, "gpu");
+            set(previous, GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, "unified");
             set(previous, "tlc.gpu.generic.frontier", "gpu-segmented");
             set(previous, "tlc.gpu.generic.max.states", "1024");
             set(previous, "tlc.gpu.generic.hash.capacity", "8192");

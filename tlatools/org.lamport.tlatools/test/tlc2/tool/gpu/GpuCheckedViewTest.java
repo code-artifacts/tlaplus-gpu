@@ -95,7 +95,6 @@ public class GpuCheckedViewTest {
             }
         } finally {
             GpuCheckedSemanticRuntime.reset();
-            GpuCheckedNativeBackend.select(false);
             for (Map.Entry<String,String> p : properties.entrySet()) {
                 if (p.getValue() == null) System.clearProperty(p.getKey());
                 else System.setProperty(p.getKey(), p.getValue());
@@ -134,8 +133,8 @@ public class GpuCheckedViewTest {
                 GpuCheckedExecutionPlan.forRequirements(GpuCheckedExecutionPlan.Profile.CHECKED_AUTO,
                         java.util.EnumSet.of(GpuCheckedExecutionPlan.Requirement.VIEW));
                 fail("VIEW requires the unified GPU identity path");
-            } catch (UnsupportedOperationException expected) {
-                assertTrue(expected.getMessage().contains("VIEW"));
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains("expected unified"));
             }
         } finally {
             for (Map.Entry<String, String> p : previous.entrySet()) {

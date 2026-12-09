@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo '用法: tlc-gpu MODEL.tla [CONFIG.cfg]'
+    echo '省略 CONFIG.cfg 时使用模型旁边的同名 .cfg。'
+}
+
+if [[ $# == 1 && $1 == --help ]]; then
+    usage
+    exit 0
+fi
+if [[ $# -lt 1 || $# -gt 2 || $1 != *.tla ]]; then
+    usage >&2
+    exit 2
+fi
+model=$1
+config=${2:-${model%.tla}.cfg}
+for input in "$model" "$config"; do
+    if [[ ! -f $input || ! -r $input ]]; then
+        printf '无法读取文件 %s\n' "$input" >&2
+        exit 2
+    fi
+done
+# Resolve inputs before switching to the isolated TLC working directory.
+[[ $model == /* ]] || model="$PWD/$model"
+[[ $config == /* ]] || config="$PWD/$config"
+bundle=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+lib="$bundle/lib"
+(cd -- "$bundle" && sha256sum --check --strict --status SHA256SUMS) || {
+    printf 'JAR 或 CUDA 库缺失或与发布版本不匹配。请检查 %s/SHA256SUMS。\n' "$bundle" >&2
+    exit 1
+}
+
+hash_capacity=${TLC_GPU_HASH_CAPACITY:-536870912}
+if [[ ! $hash_capacity =~ ^[1-9][0-9]{0,9}$ ]] || (( hash_capacity > 1073741824 )); then
+    echo 'TLC_GPU_HASH_CAPACITY 必须在 1 至 1073741824 之间，以便后端向上取整至可表示的 2 的幂。' >&2
+    exit 2
+fi
+run_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/tlc-gpu.XXXXXXXX")
+cd -- "$run_dir"
+run_dir=$(pwd -P)
+printf '运行日志 %s/run.log\n' "$run_dir"
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-0}
+export LD_LIBRARY_PATH="$lib:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+java_bin=${JAVA_HOME:+$JAVA_HOME/bin/}java
+"$java_bin" "@$bundle/l20.args" \
+    "-Djava.library.path=$lib" "-Djava.io.tmpdir=$run_dir" \
+    -Xlog:library=debug:file=library.log \
+    "-Dtlc.gpu.generic.hash.capacity=$hash_capacity" \
+    -jar "$lib/tla2tools.jar" \
+    -workers 1 -fp 80 -seed -4330492216481199137 -checkpoint 0 -noGenerateSpecTE \
+    -metadir "$run_dir/states" -config "$config" -modelcheck "$model" 2>&1 | tee run.log

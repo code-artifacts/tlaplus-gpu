@@ -321,7 +321,7 @@ public final class CheckedValueEncoder {
         return result.toString();
     }
 
-    private static long header(final int tag, final int arity, final long aux) {
+    static long header(final int tag, final int arity, final long aux) {
         return ((long) (tag & 0xff) << 56)
                 | ((long) (arity & 0x00ffffff) << 32)
                 | (aux & 0xffffffffL);

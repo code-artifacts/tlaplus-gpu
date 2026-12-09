@@ -24,6 +24,27 @@
 
     while (pc + 1 < programLen) {
         const int op = (int) program[pc];
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+        if (heapWords < 0 && op >= 0 && op < diagnosticOpcodes) {
+            auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
+            arena->opcode = op;
+            if (arena->ordinal < diagnosticOrdinals) {
+                atomicAdd(&invariantMetrics[arena->ordinal][op].calls, 1ULL);
+                if (arena->memoSlot >= 0 && op != GPU_TLA_IR_INVARIANT_MEMO_END) {
+                    auto& metric = invariantMemoMetrics[arena->ordinal][arena->memoSlot];
+                    atomicAdd(&metric.instructions, 1ULL);
+                    if (op == GPU_TLA_IR_EXISTS_NEXT || op == GPU_TLA_IR_FORALL_NEXT
+                            || op == GPU_TLA_IR_FILTER_NEXT || op == GPU_TLA_IR_MAP_NEXT
+                            || op == GPU_TLA_IR_FCN_NEXT || op == GPU_TLA_IR_CHOOSE_NEXT
+                            || op == GPU_TLA_IR_SELECT_SEQ_NEXT) atomicAdd(&metric.elements, 1ULL);
+                    if (op == GPU_TLA_IR_TUPLE || op == GPU_TLA_IR_SET_ENUM
+                            || op == GPU_TLA_IR_SUBSET
+                            || op == GPU_TLA_IR_MAP_BEGIN || op == GPU_TLA_IR_FILTER_BEGIN)
+                        atomicAdd(&metric.constructors, 1ULL);
+                }
+            }
+        }
+#endif
         const long long operand = program[pc + 1];
         GpuTlaEvalSlot a;
         GpuTlaEvalSlot b;
@@ -33,7 +54,7 @@
 
 #if GPU_TLA_EVAL_CALLS
         {
-            if (op >= GPU_TLA_IR_CALL) {
+            if (op >= GPU_TLA_IR_CALL && op <= GPU_TLA_IR_EVAL_ARGUMENT) {
                 switch (op) {
         case GPU_TLA_IR_FUNCTION:
             if constexpr (false) return GPU_TLA_IR_STATUS_BAD_OPCODE;
@@ -225,6 +246,20 @@
             if (!gpuTlaPush(stack, &sp, gpuTlaBoolSlot(gpuTlaMember(a.ref, b.ref)))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
             pc += 2;
             break;
+        case GPU_TLA_IR_POWERSET_MEMBER:
+        case GPU_TLA_IR_FCN_POWERSET_MEMBER: {
+            const bool function = op == GPU_TLA_IR_FCN_POWERSET_MEMBER;
+            if (!gpuTlaPop(stack, &sp, &c) || !gpuTlaPop(stack, &sp, &b)
+                    || (function && !gpuTlaPop(stack, &sp, &a))) return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
+            if (b.kind != 0 || c.kind != 0 || (function && a.kind != 0)) return GPU_TLA_IR_STATUS_TYPE_ERROR;
+            const int status = gpuTlaPowersetBaseStatus(c.ref);
+            if (status != GPU_TLA_IR_STATUS_OK) return status;
+            const bool member = function ? gpuTlaFunctionInSet<true>(a.ref, b.ref, c.ref)
+                    : gpuTlaPowersetMember(b.ref, c.ref);
+            if (!gpuTlaPush(stack, &sp, gpuTlaBoolSlot(member))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
+            pc += 2;
+            break;
+        }
         case GPU_TLA_IR_FCN_SET_MEMBER:
             if (!gpuTlaPop(stack, &sp, &c) || !gpuTlaPop(stack, &sp, &b)
                     || !gpuTlaPop(stack, &sp, &a)) return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
@@ -635,7 +670,7 @@
                 if (!gpuTlaAllocRecordSetOne(heap, heapTop, heapWords,
                         operand, a.ref, &ref, &capacityError)) {
                     if (capacityError) return GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
-                    if (heapTop != NULL && atomicAdd(heapTop, 0) >= heapWords) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                    if (gpuTlaHeapExhausted(heapTop, heapWords)) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                     return GPU_TLA_IR_STATUS_TYPE_ERROR;
                 }
                 if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(ref.heap, ref.offset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
@@ -651,7 +686,7 @@
                 if (!gpuTlaAllocRecordSetAppend(heap, heapTop, heapWords,
                         a.ref, operand, b.ref, &ref, &capacityError)) {
                     if (capacityError) return GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
-                    if (heapTop != NULL && atomicAdd(heapTop, 0) >= heapWords) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                    if (gpuTlaHeapExhausted(heapTop, heapWords)) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                     return GPU_TLA_IR_STATUS_TYPE_ERROR;
                 }
                 if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(ref.heap, ref.offset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
@@ -667,7 +702,7 @@
                 if (!gpuTlaAllocSetOfFcns(heap, heapTop, heapWords,
                         a.ref, b.ref, &ref, &capacityError)) {
                     if (capacityError) return GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
-                    if (heapTop != NULL && atomicAdd(heapTop, 0) >= heapWords) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                    if (gpuTlaHeapExhausted(heapTop, heapWords)) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                     return GPU_TLA_IR_STATUS_TYPE_ERROR;
                 }
                 if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(ref.heap, ref.offset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
@@ -682,7 +717,7 @@
                 int capacityError = 0;
                 if (!gpuTlaFcnFromPairs(heap, heapTop, heapWords, a.ref, &ref, &capacityError)) {
                     if (capacityError) return GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
-                    if (heapTop != NULL && atomicAdd(heapTop, 0) >= heapWords) {
+                    if (gpuTlaHeapExhausted(heapTop, heapWords)) {
                         return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                     }
                     return GPU_TLA_IR_STATUS_TYPE_ERROR;
@@ -776,7 +811,7 @@
                 GpuTlaValueRef sequence;
                 if (!gpuTlaConcatSequences(heap, heapTop, heapWords,
                         a.ref, b.ref, &sequence)) {
-                    if (heapTop != NULL && atomicAdd(heapTop, 0) >= heapWords) {
+                    if (gpuTlaHeapExhausted(heapTop, heapWords)) {
                         return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                     }
                     return GPU_TLA_IR_STATUS_TYPE_ERROR;
@@ -808,7 +843,7 @@
                     if (capacityError) return GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
                     // EXCEPT can fail either because its path is invalid or because
                     // a persistent copy-on-write update exhausted the value heap.
-                    if (heapTop != NULL && atomicAdd(heapTop, 0) >= heapWords) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                    if (gpuTlaHeapExhausted(heapTop, heapWords)) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                     return GPU_TLA_IR_STATUS_TYPE_ERROR;
                 }
                 if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(ref.heap, ref.offset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
@@ -828,6 +863,24 @@
             const int endPc = (int) (unsigned int) operand;
             if (slot < 0 || slot >= localCount || endPc < 0 || endPc >= programLen) return GPU_TLA_IR_STATUS_BAD_OPCODE;
             GpuTlaValueRef domain = a.ref;
+            if (op == GPU_TLA_IR_FCN_BEGIN && heapWords < 0 && endPc >= pc + 4) {
+                const unsigned id = (unsigned long long)program[endPc - 1] >> 32;
+                auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
+                if (id && id <= 8 && (arena->memoValid & (1U << (id - 1)))
+                        && arena->memoDomains[id - 1] == domain.offset) {
+                    if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(heap, arena->memoResults[id - 1])))
+                        return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
+                    pc = endPc;
+                    break;
+                }
+            }
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            if (op == GPU_TLA_IR_FCN_BEGIN && heapWords < 0) {
+                auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
+                if (arena->ordinal < diagnosticOrdinals && arena->memoSlot >= 0)
+                    atomicAdd(&invariantMemoMetrics[arena->ordinal][arena->memoSlot].constructors, 1ULL);
+            }
+#endif
             int size = 0;
             if (op == GPU_TLA_IR_SELECT_SEQ_BEGIN) {
                 if (!gpuTlaSequenceLength(domain, &size)) return GPU_TLA_IR_STATUS_TYPE_ERROR;
@@ -969,6 +1022,13 @@
                             frame.outputCount, 0U);
                     if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(heap, frame.outputOffset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
                 } else if (frame.kind == GPU_TLA_IR_FCN_BEGIN) {
+                    const unsigned id = (unsigned long long)operand >> 32;
+                    if (heapWords < 0 && id && id <= 8) {
+                        auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
+                        arena->memoDomains[id - 1] = frame.domainOffset;
+                        arena->memoResults[id - 1] = frame.outputOffset;
+                        arena->memoValid |= 1U << (id - 1);
+                    }
                     heap[frame.outputOffset] = gpuTlaMakeHeader(
                             GPU_TLA_TAG_FCN_RCD, frame.size, GPU_TLA_FCN_DOMAIN_EXPLICIT);
                     if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(heap, frame.outputOffset))) {
@@ -1030,6 +1090,65 @@
             if (operand < 0 || operand >= programLen || (operand % 2) != 0) return GPU_TLA_IR_STATUS_BAD_OPCODE;
             pc = (int) operand;
             break;
+        case GPU_TLA_IR_INVARIANT_MEMO_BEGIN:
+        case GPU_TLA_IR_INVARIANT_MEMO_END: {
+            const bool begin = op == GPU_TLA_IR_INVARIANT_MEMO_BEGIN;
+            const int site = (int)((operand >> 32) & 7);
+            if (heapWords >= 0) {
+                pc += 2;
+                break;
+            }
+            auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            auto* metric = arena->ordinal < diagnosticOrdinals
+                    ? &invariantMemoMetrics[arena->ordinal][site] : nullptr;
+            arena->memoSlot = begin ? site : -1;
+            if (begin && metric) atomicAdd(&metric->attempts, 1ULL);
+#endif
+#ifndef TLC_INVARIANT_MEASURE_NO_REUSE
+            const int root = (int)((operand >> 42) & 127) - 1;
+            const bool cross = (operand & (1LL << 49)) != 0;
+            const int local = (int)((operand >> 35) & 127) - 1;
+            const int key = local < 0 ? -1 : (int)localRoots[local];
+            const int bit = 1 << site;
+            auto* source = cross ? arena->sourceMemo : nullptr;
+            if (begin) {
+                const bool localHit = (arena->expressionValid & bit)
+                        && arena->expressionKeys[site] == key;
+                const bool sourceHit = !localHit && source && source->site == program + pc
+                        && source->root == currentRoots[root];
+                if (localHit || sourceHit) {
+                    const int value = localHit ? arena->expressionValues[site] : (source->value ? -2 : -1);
+                    const auto result = value < 0 ? gpuTlaBoolSlot(value == -2) : gpuTlaRefSlot(heap, value);
+                    if (!gpuTlaPush(stack, &sp, result)) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+                    if (metric) atomicAdd(localHit ? &metric->localHits : &metric->sourceHits, 1ULL);
+                    arena->memoSlot = -1;
+#endif
+                    pc = (int)operand;
+                    break;
+                }
+            } else if (sp > 0) {
+                const auto& result = stack[sp - 1];
+                const bool expectedBool = (operand & (1LL << 50)) != 0;
+                bool value = false;
+                if ((!expectedBool || gpuTlaSlotToBool(result, &value)) &&
+                        (result.kind == 0 || result.kind == 1)) {
+                    arena->expressionKeys[site] = key;
+                    arena->expressionValues[site] = result.kind == 0
+                            ? result.ref.offset : (result.boolean ? -2 : -1);
+                    arena->expressionValid |= bit;
+                    if (source && result.kind == 1) {
+                        source->site = program + (int)operand;
+                        source->root = (int)currentRoots[root];
+                        source->value = result.boolean;
+                    }
+                }
+            }
+#endif
+            pc += 2;
+            break;
+        }
         case GPU_TLA_IR_RETURN:
 #if GPU_TLA_EVAL_CALLS
             {

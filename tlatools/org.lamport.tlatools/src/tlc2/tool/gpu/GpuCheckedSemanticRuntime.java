@@ -1,15 +1,6 @@
 package tlc2.tool.gpu;
 
-/**
- * Process-local lifecycle for the explicitly selected checked GPU semantics.
- *
- * <p>The distinction between initialization fallback and an execution failure
- * is deliberate.  A descriptor can be rejected before BFS starts and the
- * existing host checked-auto implementation may then be used.  Once the GPU
- * semantic backend has accepted a layer, a capacity or semantic error must be
- * reported to TLC; silently switching implementations at that point would
- * make the visited set and the reported result incomparable.</p>
- */
+/** Process-local lifecycle for the unified checked GPU backend. */
 public final class GpuCheckedSemanticRuntime {
     public enum State {
         INACTIVE,
@@ -30,25 +21,16 @@ public final class GpuCheckedSemanticRuntime {
 
     private static volatile State state = State.INACTIVE;
     private static volatile String reason;
-    private static volatile boolean unified;
 
     private GpuCheckedSemanticRuntime() { }
 
     static synchronized void beginInitialization() {
         state = State.INITIALIZING;
         reason = null;
-        unified = false;
-    }
-
-    static synchronized void configureUnified(final boolean enabled) {
-        if (state != State.INITIALIZING) {
-            throw new IllegalStateException("execution placement must be fixed before activation");
-        }
-        unified = enabled;
     }
 
     public static boolean isUnified() {
-        return unified && state == State.ACTIVE;
+        return isActive();
     }
 
     static synchronized void activate() {
@@ -60,15 +42,6 @@ public final class GpuCheckedSemanticRuntime {
         reason = null;
     }
 
-    static synchronized void fallback(final String message) {
-        if (state == State.ACTIVE || state == State.FAILED) {
-            throw new IllegalStateException(
-                    "cannot fall back after checked GPU semantic execution started");
-        }
-        state = State.FALLBACK;
-        reason = message;
-    }
-
     public static synchronized void fail(final String message) {
         if (state == State.FAILED) return;
         state = State.FAILED;
@@ -78,19 +51,6 @@ public final class GpuCheckedSemanticRuntime {
     static synchronized void reset() {
         state = State.INACTIVE;
         reason = null;
-        unified = false;
-    }
-
-    /** Compatibility hook for code which only knows the old boolean API. */
-    static void setActive(final boolean enabled) {
-        if (enabled) {
-            if (state == State.INACTIVE || state == State.FALLBACK) {
-                beginInitialization();
-            }
-            activate();
-        } else {
-            reset();
-        }
     }
 
     public static boolean isActive() {

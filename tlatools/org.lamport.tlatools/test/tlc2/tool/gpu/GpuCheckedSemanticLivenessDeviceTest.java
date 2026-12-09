@@ -19,13 +19,11 @@ public class GpuCheckedSemanticLivenessDeviceTest {
         Assume.assumeTrue("requires -Dtlc.gpu.checked.test.device=true",
                 Boolean.getBoolean("tlc.gpu.checked.test.device"));
         GpuCheckedSemanticRuntime.reset();
-        GpuCheckedNativeBackend.select(true);
     }
 
     @After
     public void resetBackend() {
         GpuCheckedSemanticRuntime.reset();
-        GpuCheckedNativeBackend.select(false);
     }
 
     @Test

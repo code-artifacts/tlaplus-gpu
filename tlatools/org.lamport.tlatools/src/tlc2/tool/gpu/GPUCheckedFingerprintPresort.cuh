@@ -142,7 +142,25 @@ struct FingerprintOrder {
         return FP_TRAVERSAL_OK;
     }
 
-    __device__ FingerprintTraversalFailure prepare(FingerprintSortSpace* space, int tag) {
+    // RecordValue compares arity first. Equal-arity members must still
+    // satisfy the original certificate against a common representative.
+    __device__ bool certifiedRecordArities() const {
+        if (depth >= 127) return false;
+        int representatives[8];
+        for (int i = 0; i < 8; ++i) representatives[i] = -1;
+        for (int i = 0; i < count; ++i) {
+            const auto key = fingerprintSortKey(value, i);
+            if (semanticTag(key) != GPU_TLA_TAG_RECORD
+                    || (dSemanticIdentityMode == 2 && !normalizedShape64(key))) return false;
+            const int arity = semanticArity(key);
+            if (arity < 0 || arity >= 8) return false;
+            if (representatives[arity] < 0) representatives[arity] = i;
+            else if (!fingerprintSameOrderedShape(fingerprintSortKey(value, representatives[arity]), key, depth)) return false;
+        }
+        return true;
+    }
+
+    __device__ FingerprintTraversalFailure prepareUncached(FingerprintSortSpace* space, int tag) {
         if (!count) return FP_TRAVERSAL_OK;
         const bool record = tag == GPU_TLA_TAG_RECORD;
         const int wordsPerEntry = record ? 2 : 1;
@@ -165,6 +183,7 @@ struct FingerprintOrder {
             const auto first = fingerprintSortKey(value, 0);
             for (int i = 1; i < count; ++i) {
                 if (!fingerprintSameOrderedShape(first, fingerprintSortKey(value, i), depth)) {
+                    if (tag == GPU_TLA_TAG_SET_ENUM && certifiedRecordArities()) break;
                     return prepareDirectional(tag);
                 }
             }
@@ -192,6 +211,49 @@ struct FingerprintOrder {
         }
         count = unique;
         return FP_TRAVERSAL_OK;
+    }
+
+    __device__ FingerprintTraversalFailure prepare(FingerprintSortSpace* space, int tag) {
+#ifdef TLC_SEGMENT_FINGERPRINT_ORDER_CACHE
+        if (count < 2 || count > fingerprintOrderCacheEntries || value.permutation != 0
+                || !dFingerprintOrderCache || value.heap != dFingerprintOrderHeap
+                || value.offset < 0 || value.offset >= dFingerprintOrderLimit) {
+            return prepareUncached(space, tag);
+        }
+        // A comparison that succeeded at one depth can fail at another.
+        const auto key = 2ULL + (static_cast<unsigned long long>(value.offset) << 8U) + depth;
+        const auto slot = gpuTlaMix64(key) & (fingerprintOrderCacheSlots - 1);
+        auto& entry = dFingerprintOrderCache[slot];
+        cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> published(entry.key);
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+        atomicAdd(&fingerprintOrderCandidates, 1ULL);
+#endif
+        if (published.load(cuda::memory_order_acquire) == key) {
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            atomicAdd(&fingerprintOrderHits, 1ULL);
+#endif
+            const int wordsPerEntry = tag == GPU_TLA_TAG_RECORD ? 2 : 1;
+            if (count > space->remaining / wordsPerEntry) return FP_TRAVERSAL_SPACE;
+            // Preserve the exact original workspace bound for descendants.
+            space->words += count * wordsPerEntry;
+            space->remaining -= count * wordsPerEntry;
+            indices = entry.indices;
+            count = entry.count;
+            return FP_TRAVERSAL_OK;
+        }
+        const auto result = prepareUncached(space, tag);
+        if (result == FP_TRAVERSAL_OK) {
+            unsigned long long empty = 0;
+            if (published.compare_exchange_strong(empty, 1, cuda::memory_order_relaxed)) {
+                entry.count = count;
+                for (int i = 0; i < count; ++i) entry.indices[i] = indices[i];
+                published.store(key, cuda::memory_order_release);
+            }
+        }
+        return result;
+#else
+        return prepareUncached(space, tag);
+#endif
     }
 };
 

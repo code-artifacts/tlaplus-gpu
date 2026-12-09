@@ -83,6 +83,9 @@ final class GPUCheckedKernel {
             long[] exprProgram, long[] exprStarts, long[] exprLens, long[] constantHeap,
             int maxDepth);
     static native long[] genericFrontierSnapshot();
+    static native void configureGeneration(int layout, boolean sizeByCapacity);
+    static native void enableResumableVisitedProbe();
+    static native int generationSourceLimit(int prefixWords, int inputWords);
     static native long[] genericFrontierStats();
     static native long[] genericFrontierTransferStats();
     static native long csrCycleFilterCreate(int vertices, int edges, long maxBytes);

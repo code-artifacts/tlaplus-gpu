@@ -87,7 +87,7 @@ public final class GpuCheckedExecutionPlan {
         }
         final String backend = System.getProperty(SEMANTIC_BACKEND_PROPERTY, "unified").trim();
         if ("presort".equals(mode) && (profile != Profile.CHECKED_AUTO || identity == GpuCheckedIdentity.LEGACY64
-                || !("unified".equalsIgnoreCase(backend) || "gpu".equalsIgnoreCase(backend)))) {
+                || !"unified".equalsIgnoreCase(backend))) {
             throw new IllegalArgumentException("GPU fingerprint presort requires checked-auto GPU semantics and fp64-digest or normalized64");
         }
         return mode;
@@ -107,18 +107,16 @@ public final class GpuCheckedExecutionPlan {
     }
 
     public static boolean isGpuSemanticBackendRequested() {
-        final String value = System.getProperty(SEMANTIC_BACKEND_PROPERTY,
-                "unified").trim();
-        if ("unified".equalsIgnoreCase(value)) return isCheckedAutoRequested();
-        if (value.isEmpty() || "host".equalsIgnoreCase(value)) return false;
-        if ("gpu".equalsIgnoreCase(value)) return true;
-        throw new IllegalArgumentException("unknown checked GPU semantic backend '"
-                + value + "' (expected unified, host or gpu)");
+        return isUnifiedRequested();
     }
 
     public static boolean isUnifiedRequested() {
-        return isCheckedAutoRequested() && "unified".equalsIgnoreCase(
-                System.getProperty(SEMANTIC_BACKEND_PROPERTY, "unified").trim());
+        final String backend = System.getProperty(SEMANTIC_BACKEND_PROPERTY, "unified").trim();
+        if (!"unified".equalsIgnoreCase(backend)) {
+            throw new IllegalArgumentException("unknown checked GPU semantic backend '" + backend
+                    + "' (expected unified)");
+        }
+        return isCheckedAutoRequested();
     }
 
     public static GpuCheckedExecutionPlan select(final ITool tool, final int initialStateCount,

@@ -13,6 +13,10 @@ Currently, every commit to the master branch is built & uploaded to the [1.8.0 C
 If you want the latest fixes & features you can use that pre-release.
 If you want to consume the TLA⁺ tools as a Java dependency in your software project, Maven packages are periodically published to [oss.sonatype.org](https://oss.sonatype.org/content/repositories/snapshots/org/lamport/tla2tools/).
 
+GPU TLC on NVIDIA L20
+---------------------
+Run the checked backend with `./tlc-gpu TwoPhase.tla TwoPhaseRM7.cfg`. The historical GENERIC expansion engine runs with `./dist/generic-l20/tlc-generic TwoPhase.tla TwoPhaseRM7.cfg`. See [the L20 package guide](tlc-gpu-l20/README.md) for the execution profile and source build command.
+
 Use
 ---
 The TLA⁺ tools require Java 11+ to run.

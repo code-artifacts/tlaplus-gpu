@@ -50,9 +50,9 @@ def read_run(directory, backend):
 
 
 def compare(directories):
-    if len(directories) not in (3, 4):
-        raise ValueError("expected CPU, host, GPU and optional unified run directories")
-    names = ("cpu", "host", "gpu", "unified")[:len(directories)]
+    if len(directories) not in (2, 3, 4):
+        raise ValueError("expected CPU and unified, or a three- or four-way archived comparison")
+    names = ("cpu", "unified") if len(directories) == 2 else ("cpu", "host", "gpu", "unified")[:len(directories)]
     runs = [read_run(directory, backend)
             for directory, backend in zip(directories, names)]
     failed = any(run[:2] != runs[0][:2] for run in runs[1:])
@@ -77,15 +77,9 @@ def compare(directories):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cpu")
-    parser.add_argument("host")
-    parser.add_argument("gpu")
-    parser.add_argument("unified", nargs="?")
+    parser.add_argument("directories", nargs="+", metavar="RUN")
     args = parser.parse_args()
     try:
-        directories = (args.cpu, args.host, args.gpu)
-        if args.unified is not None:
-            directories += (args.unified,)
-        raise SystemExit(compare(directories))
+        raise SystemExit(compare(args.directories))
     except (ValueError, OSError, KeyError) as error:
         parser.exit(1, f"RESULT=FAIL: {error}\n")

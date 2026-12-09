@@ -131,11 +131,13 @@ public final class GpuCheckedTlaSuccessorCompiler implements ToolGlobals {
         }
         if (rootRelation < 0) throw unsupported("no Next actions were provided");
         builder.setRootRelation(rootRelation);
+        final List<Action> earlierInvariants = new ArrayList<Action>();
         for (int i = 0; i < invariants.length; i++) {
             try {
-                final GpuCheckedTlaIR compiled = GpuCheckedTlaIRCompiler.compile(
-                        tool, invariants[i].con, vars, invariants[i].pred);
+                final GpuCheckedTlaIR compiled = GpuCheckedTlaIRCompiler.compileOrderedInvariant(
+                        tool, invariants[i].con, vars, invariants[i].pred, earlierInvariants, i);
                 builder.addInvariant(compiled, i);
+                earlierInvariants.add(invariants[i]);
             } catch (UnsupportedOperationException unsupported) {
                 if (DEBUG) {
                     System.out.println("GPU generic invariant " + i

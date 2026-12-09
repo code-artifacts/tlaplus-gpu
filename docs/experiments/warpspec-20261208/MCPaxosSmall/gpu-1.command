@@ -1,0 +1,1 @@
+/home/ubuntu/Documents/Codex/2026-12-08/warpspec-tla-gpu-praveen-perera-apache/outputs/warpspec/bin/warpspec check --gpu --json --cache-dir /home/ubuntu/tlaplus-gpu/states/warpspec-comparison/20261208.rpuHV9jJ/cache --slots 536870912 --frontier 33554432 /home/ubuntu/tlaplus-gpu/MCPaxosSmall.tla /home/ubuntu/tlaplus-gpu/MCPaxosSmall.cfg 

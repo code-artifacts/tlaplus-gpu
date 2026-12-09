@@ -1,0 +1,25 @@
+2026-12-08T12:19:54+08:00 TwoPhaseRM7 1
+运行日志 /home/ubuntu/tlaplus-gpu/states/warpspec-comparison/20261208.rpuHV9jJ/TwoPhaseRM7/tlc-fresh-1/run.log
+Model checking completed. No error has been found.
+2744706 states generated, 296448 distinct states found, 0 states left on queue.
+Finished in 01s at (2026-12-08 12:19:55)
+2026-12-08T12:19:55+08:00 TwoPhaseRM7 2
+运行日志 /home/ubuntu/tlaplus-gpu/states/warpspec-comparison/20261208.rpuHV9jJ/TwoPhaseRM7/tlc-fresh-2/run.log
+Model checking completed. No error has been found.
+2744706 states generated, 296448 distinct states found, 0 states left on queue.
+Finished in 01s at (2026-12-08 12:19:57)
+2026-12-08T12:19:57+08:00 TwoPhaseRM7 3
+运行日志 /home/ubuntu/tlaplus-gpu/states/warpspec-comparison/20261208.rpuHV9jJ/TwoPhaseRM7/tlc-fresh-3/run.log
+Model checking completed. No error has been found.
+2744706 states generated, 296448 distinct states found, 0 states left on queue.
+Finished in 01s at (2026-12-08 12:19:58)
+2026-12-08T12:19:59+08:00 MCPaxos 1
+运行日志 /home/ubuntu/tlaplus-gpu/states/warpspec-comparison/20261208.rpuHV9jJ/MCPaxos/tlc-fresh-1/run.log
+Model checking completed. No error has been found.
+70696917 states generated, 8220065 distinct states found, 0 states left on queue.
+Finished in 03min 31s at (2026-12-08 12:23:31)
+2026-12-08T12:23:32+08:00 TwoPhaseP11 1
+运行日志 /home/ubuntu/tlaplus-gpu/states/warpspec-comparison/20261208.rpuHV9jJ/TwoPhaseP11/tlc-fresh-1/run.log
+Model checking completed. No error has been found.
+5371377666 states generated, 366993408 distinct states found, 0 states left on queue.
+Finished in 06min 58s at (2026-12-08 12:30:30)

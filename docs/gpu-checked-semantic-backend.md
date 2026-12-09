@@ -1,10 +1,6 @@
 # Opt-in GPU semantic backend for checked-auto
 
-Current behavior (2026-10-21): `checked-auto` defaults to the new `unified`
-backend, documented in [gpu-checked-unified.md](gpu-checked-unified.md).
-The remainder of this document describes the explicit compatibility
-`semantic.backend=gpu` and `semantic.backend=host` implementations as of
-2026-10-08. Its default/fallback statements apply to that historical design.
+This document records the retired host and GPU-semantic compatibility backends. The current L20 build uses unified checked execution. [Current execution paths and build instructions](gpu-checked-unified.md).
 
 Date: 2026-10-08. Source base: `b0a809a`, plus working-tree changes.
 

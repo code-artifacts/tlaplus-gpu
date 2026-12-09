@@ -1,0 +1,9 @@
+slushlarge-baseline-prefix-1-confirm-fixed {'depthLimit': 21, 'timedOut': False, 'seconds': 107.88877803698415, 'rc': 0, 'peakMiB': 22606, 'counts': [('46471369', '7876728', '2539000')], 'fusedSeconds': 98.59273945199985}
+slushlarge-next-v2-prefix-1-confirm-fixed {'depthLimit': 21, 'timedOut': False, 'seconds': 142.74932866200106, 'rc': 0, 'peakMiB': 22606, 'counts': [('46471369', '7876728', '2539000')], 'fusedSeconds': 133.752142677}
+slushlarge-cpu-prefix-24-confirm-fixed {'depthLimit': 21, 'timedOut': False, 'seconds': 19.957169761997648, 'rc': 0, 'peakMiB': 0, 'counts': [('46471369', '7876728', '2539000')], 'fusedSeconds': 0.0}
+slushlarge-cpu-prefix-48-confirm-fixed {'depthLimit': 21, 'timedOut': False, 'seconds': 20.95628427900374, 'rc': 0, 'peakMiB': 0, 'counts': [('46471369', '7876728', '2539000')], 'fusedSeconds': 0.0}
+slushlarge-fingerprint-prefix-1-stage-fixed {'depthLimit': 21, 'timedOut': False, 'seconds': 141.54657897999277, 'rc': 0, 'peakMiB': 22606, 'counts': [('46471369', '7876728', '2539000')], 'fusedSeconds': 132.50523367299996}
+slushlarge-invariants-v2-prefix-1-stage-fixed {'depthLimit': 21, 'timedOut': False, 'seconds': 141.13845412502997, 'rc': 0, 'peakMiB': 22542, 'counts': [('46471369', '7876728', '2539000')], 'fusedSeconds': 132.34655648900008}
+nanolarge-next-v2-prefix-1-scout-fixed {'depthLimit': 12, 'timedOut': True, 'seconds': 50.91578273900086, 'rc': 143, 'peakMiB': 25486, 'counts': [], 'fusedSeconds': 26.866648336}
+kvlarge-next-v2-prefix-1-scout-fixed {'depthLimit': 12, 'timedOut': False, 'seconds': 40.58050165901659, 'rc': 0, 'peakMiB': 24590, 'counts': [('8440592', '1167733', '742677')], 'fusedSeconds': 33.638948081999985}
+aba-next-v2-prefix-1-scout-fixed {'depthLimit': 12, 'timedOut': False, 'seconds': 0.9160557179711759, 'rc': 255, 'peakMiB': 0, 'counts': [('32', '0', '0')], 'fusedSeconds': 0.0}

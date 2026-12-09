@@ -63,6 +63,7 @@ class SemanticComparisonTest(unittest.TestCase):
         log = unified / "run.log"
         log.write_text(log.read_text().replace("CHECKED_AUTO_GPU_SEMANTIC", "CHECKED_AUTO_UNIFIED")
                        + "GPU semantic liveness fallback: SCC capacity; CPU SCC on same graph\n")
+        self.assertEqual(0, compare([self.runs[0], unified]))
         self.runs.append(unified)
         self.assertEqual(0, self.run_comparison())
         (unified / "layers" / "layer-000001.fps").write_text(

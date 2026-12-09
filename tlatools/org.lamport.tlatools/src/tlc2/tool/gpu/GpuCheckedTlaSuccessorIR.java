@@ -133,7 +133,44 @@ public final class GpuCheckedTlaSuccessorIR {
                 lengths[i] |= (long) (prefix + 1) << 33; // Zero means copy all for bare lengths.
             }
         }
+        for (int i = invariantExprFirst; i < invariantExprFirst + invariantOrdinals.length; ++i) {
+            final int start = (int) exprStarts[i];
+            final int length = (int) exprLens[i];
+            lengths[i] |= GpuCheckedTlaIR.invariantDependencyDescriptor(exprProgram, start, length);
+            // Invariant program entries cannot also be enumeration domains.
+            if (GpuCheckedTlaIR.incrementalFunctionInvariant(exprProgram, start, length)) {
+                lengths[i] |= 1L << 41;
+            }
+        }
+        // Mark a leading, side-effect-free domain load. Only nested cursors or
+        // a single flat domain are split; all dependent inner loops keep their bindings.
+        if (branchTable.length > 0 && branchTable[0] != RELATION_PACKAGE_MAGIC) {
+            for (int branch = 0; branch < branchTable.length; branch += 2) {
+                final int first = (int)branchTable[branch], count = (int)branchTable[branch + 1];
+                if (count == 0) continue;
+                final int op = (int)opTable[3 * first];
+                if (!enumeration(op)) continue;
+                final int expr = (int)opTable[3 * first + 2];
+                final int start = (int)exprStarts[expr];
+                if (exprLens[expr] != 4 || exprProgram[start + 2] != GpuCheckedTlaIR.OP_RETURN
+                        || (exprProgram[start] != GpuCheckedTlaIR.OP_LOAD_CONST
+                        && exprProgram[start] != GpuCheckedTlaIR.OP_LOAD_VAR)) continue;
+                boolean nested = false;
+                int domains = 0;
+                for (int i = first; i < first + count; ++i) {
+                    final int k = (int)opTable[3 * i];
+                    if (enumeration(k)) domains++;
+                    nested |= k == OP_ENUM_NESTED || k == OP_ENUM_LOCAL_NESTED;
+                }
+                if (nested || domains == 1) lengths[expr] |= 1L << 41;
+            }
+        }
         return lengths;
+    }
+
+    private static boolean enumeration(final int op) {
+        return op == OP_ENUM || op == OP_ENUM_LOCAL || op == OP_ENUM_NESTED
+                || op == OP_ENUM_LOCAL_NESTED;
     }
 
     public long[] constantHeap() {

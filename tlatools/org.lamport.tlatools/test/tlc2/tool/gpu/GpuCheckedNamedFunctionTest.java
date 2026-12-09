@@ -103,7 +103,6 @@ public class GpuCheckedNamedFunctionTest {
             assertEquals(3, GpuCheckedAutoFrontier.stats()[1]);
         } finally {
             GpuCheckedSemanticRuntime.reset();
-            GpuCheckedNativeBackend.select(false);
             for (Map.Entry<String, String> entry : previous.entrySet()) {
                 if (entry.getValue() == null) System.clearProperty(entry.getKey());
                 else System.setProperty(entry.getKey(), entry.getValue());

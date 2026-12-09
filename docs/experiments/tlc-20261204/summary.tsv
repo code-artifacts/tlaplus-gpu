@@ -1,0 +1,7 @@
+model	start	end	exit_code	result	tlc_elapsed	log
+TwoPhase-P11	2026-12-04T16:53:39+08:00	2026-12-04T17:00:38+08:00	0	passed	06min 56s	/home/ubuntu/tlaplus-gpu/states/visited-resume-legacy64/20261204-165339.IRL2MtxL/TwoPhase-P11/run.log
+MCPaxos	2026-12-04T17:00:38+08:00	2026-12-04T17:04:11+08:00	0	passed	03min 32s	/home/ubuntu/tlaplus-gpu/states/visited-resume-legacy64/20261204-165339.IRL2MtxL/MCPaxos/run.log
+MCPaxosSmall	2026-12-04T17:04:11+08:00	2026-12-04T19:38:31+08:00	0	passed	02h 34min	/home/ubuntu/tlaplus-gpu/states/visited-resume-legacy64/20261204-165339.IRL2MtxL/MCPaxosSmall/run.log
+TwoPhaseRM7	2026-12-04T19:38:31+08:00	2026-12-04T19:38:32+08:00	0	passed	01s	/home/ubuntu/tlaplus-gpu/states/visited-resume-legacy64/20261204-165339.IRL2MtxL/TwoPhaseRM7/run.log
+TwoPhaseRM12	2026-12-04T19:38:32+08:00	2026-12-04T19:38:32+08:00	-	blocked	-	/home/ubuntu/tlaplus-gpu/states/visited-resume-legacy64/20261204-165339.IRL2MtxL/TwoPhaseRM12/run.log
+MultiPaxos_MCno	2026-12-04T19:38:32+08:00	2026-12-04T21:44:44+08:00	0	passed	02h 06min	/home/ubuntu/tlaplus-gpu/states/visited-resume-legacy64/20261204-165339.IRL2MtxL/MultiPaxos_MCno/run.log

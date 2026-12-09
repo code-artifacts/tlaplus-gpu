@@ -129,9 +129,7 @@ public class GpuCheckedExecutionPlanTest {
     @Test
     public void legacyProfileDoesNotImplicitlyRequestUnifiedSemantics() {
         assertFalse(GpuCheckedExecutionPlan.isGpuSemanticBackendRequested());
-        System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY,
-                "gpu");
-        assertTrue(GpuCheckedExecutionPlan.isGpuSemanticBackendRequested());
+
     }
 
     @Test

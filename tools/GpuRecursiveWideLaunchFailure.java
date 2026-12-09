@@ -32,7 +32,7 @@ public final class GpuRecursiveWideLaunchFailure {
         }
         long[] after = GpuCheckedAutoFrontier.stats();
         if (after[3] != before[3] || after[2] != before[2]
-                || GpuCheckedNativeBackend.genericFrontierStats()[3] != before[3])
+                || GPUCheckedKernel.genericFrontierStats()[3] != before[3])
             throw new AssertionError("failed layer published frontier/depth");
         if (GpuCheckedSemanticRuntime.state() != GpuCheckedSemanticRuntime.State.FAILED)
             throw new AssertionError("failed layer left runtime usable");

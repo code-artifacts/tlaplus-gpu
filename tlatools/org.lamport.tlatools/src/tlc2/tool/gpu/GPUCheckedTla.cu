@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #include <jni.h>
 #include <stdio.h>
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <stdlib.h>
 #include <vector>
+#include <unordered_set>
 #include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
@@ -932,6 +934,33 @@ static size_t gSemanticVisitedAllocatedBytes = 0;
 static int gSemanticVisitedAllocations = 0;
 static int gSemanticVisitedFailAfter = -1;
 __device__ int dSemanticIdentityMode = 0;
+__device__ bool dLegacy64KeyOnly = false;
+constexpr int fingerprintOrderCacheSlots = 4096;
+constexpr int fingerprintOrderCacheEntries = 32;
+struct FingerprintOrderCacheEntry {
+    unsigned long long key;
+    int count;
+    int indices[fingerprintOrderCacheEntries];
+};
+static FingerprintOrderCacheEntry* gFingerprintOrderCache = nullptr;
+__device__ FingerprintOrderCacheEntry* dFingerprintOrderCache = nullptr;
+__device__ const long long* dFingerprintOrderHeap = nullptr;
+__device__ int dFingerprintOrderLimit = 0;
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+__device__ unsigned long long fingerprintOrderCandidates, fingerprintOrderHits;
+__device__ unsigned long long projectedCandidates, projectedWaves, cooperativeWaves;
+__device__ unsigned long long plannedNextCandidates;
+#endif
+
+__global__ void resetFingerprintOrderCache(const long long* heap, int limit) {
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot == 0) {
+        dFingerprintOrderHeap = heap;
+        dFingerprintOrderLimit = limit;
+    }
+    dFingerprintOrderCache[slot].key = 0;
+}
+
 __device__ int* dFingerprintSortWords = NULL;
 __device__ int dFingerprintSortStride = 0;
 __device__ int dFingerprintSortSlots = 0;
@@ -997,6 +1026,13 @@ static int* gSemanticSnapshotCacheValues = NULL;
 
 __constant__ unsigned long long cSemanticFpTable[256];
 __device__ int dSemanticEnabled = 0;
+__device__ bool dResumableVisitedProbe = false;
+#ifdef TLC_VISITED_DIAGNOSTICS
+struct VisitedProbeCounters {
+    unsigned long long earlyHits, probes, cas, resumed, resumedPastSlot;
+};
+__device__ VisitedProbeCounters dVisitedProbeCounters;
+#endif
 __device__ int dSemanticModelCount = 0;
 __device__ int dSemanticPermutationCount = 0;
 __device__ int dSemanticStringCount = 0;
@@ -2499,6 +2535,10 @@ static const int GPU_TLA_IR_SUBRETURN = 75;
 static const int GPU_TLA_IR_FUNCTION = 76;
 static const int GPU_TLA_IR_TAILCALL = 77;
 static const int GPU_TLA_IR_EVAL_ARGUMENT = 78;
+static const int GPU_TLA_IR_POWERSET_MEMBER = 79;
+static const int GPU_TLA_IR_FCN_POWERSET_MEMBER = 80;
+static const int GPU_TLA_IR_INVARIANT_MEMO_BEGIN = 81;
+static const int GPU_TLA_IR_INVARIANT_MEMO_END = 82;
 // Packed by GpuCheckedTlaSuccessorIR.semanticDeviceExprLens. The low word
 // remains the length; bare lengths keep the launch-selected interpreter.
 static constexpr unsigned long long GPU_TLA_EXPR_PLAIN = 1ULL << 32;
@@ -2514,6 +2554,19 @@ static bool gpuTlaProgramHasCalls(const long long* code, int words) {
     return false;
 }
 static bool gGenericHasCalls = false;
+static constexpr unsigned long long GPU_TLA_ENUM_PARTITION = 1ULL << 41;
+static constexpr unsigned long long GPU_TLA_INVARIANT_FUNCTION_UPDATE = 1ULL << 41;
+static constexpr unsigned long long GPU_TLA_INVARIANT_SUBSET = 1ULL << 61;
+static constexpr unsigned long long GPU_TLA_INVARIANT_DEPENDENCIES = 1ULL << 62;
+static constexpr unsigned long long GPU_TLA_INVARIANT_NO_ALLOC = 1ULL << 63;
+__device__ bool dInvariantDependencyProjection = false;
+__device__ bool dPreviouslyCheckedInputs = false;
+static int gGenericEnumParts = 1;
+static int gGenerationLayout = 0;
+static bool gGenerationAdjacentSources = false;
+static bool gSizeGenerationByCapacity = false;
+static int gPeakWordsPerSource = 0;
+static int gPeakAcceptedPerSource = 0;
 
 static const int GPU_TLA_IR_STATUS_OK = 0;
 static const int GPU_TLA_IR_STATUS_STACK_OVERFLOW = 1;
@@ -2585,10 +2638,92 @@ __device__ bool gpuTlaSlotToInt(const GpuTlaEvalSlot slot, int* out) {
     return true;
 }
 
+// The suffix of the resident heap has the same offset ABI as ordinary values.
+// One lane owns its slice until the boolean predicate returns. No successor
+// root or edge stores a predicate result offset.
+static constexpr int invariantSliceWords = 16384;
+static int gInvariantLanes = 0;
+__device__ int dInvariantLanes = 0;
+
+static constexpr int invariantMemoSlots = 8;
+
+struct InvariantSourceMemo {
+    const long long* site = nullptr;
+    int root = -1;
+    bool value = false;
+};
+
+struct InvariantArena {
+    int next;
+    int end;
+    int* sharedTop;
+    unsigned memoValid;
+    int memoDomains[8], memoResults[8];
+    InvariantSourceMemo* sourceMemo;
+    int expressionValid;
+    int expressionKeys[invariantMemoSlots];
+    int expressionValues[invariantMemoSlots];
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+    int ordinal;
+    int opcode;
+    unsigned long long allocated;
+    int memoSlot = -1;
+#endif
+};
+
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+struct InvariantMetric {
+    unsigned long long calls, words, high;
+};
+static constexpr int diagnosticOrdinals = 32;
+static constexpr int diagnosticOpcodes = 128;
+__device__ InvariantMetric invariantMetrics[diagnosticOrdinals][diagnosticOpcodes];
+__device__ unsigned long long invariantInvocations[diagnosticOrdinals];
+__device__ unsigned long long checkedCandidateLanes, checkedLeaders;
+__device__ unsigned long long invariantReuseChecks, invariantReused;
+__device__ unsigned long long powersetLanes, powersetElements;
+struct InvariantMemoMetric {
+    unsigned long long attempts, localHits, sourceHits, instructions, elements, constructors, words;
+};
+__device__ InvariantMemoMetric invariantMemoMetrics[diagnosticOrdinals][invariantMemoSlots];
+#endif
+
+__device__ bool gpuTlaHeapExhausted(int* top, int capacity) {
+    if (!top) return false;
+    if (capacity < 0) {
+        top = reinterpret_cast<InvariantArena*>(top)->sharedTop;
+        capacity = ~capacity;
+    }
+    return atomicAdd(top, 0) >= capacity;
+}
+
 __device__ bool gpuTlaAllocWords(long long* heap, int* heapTop, int heapWords, int words, int* outOffset) {
-    if (heap == NULL || heapTop == NULL || heapWords <= 0 || words <= 0) return false;
+    if (!heap || !heapTop || words <= 0) return false;
+    if (heapWords < 0) {
+        InvariantArena* arena = reinterpret_cast<InvariantArena*>(heapTop);
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+        arena->allocated += words;
+        if (arena->ordinal < diagnosticOrdinals && arena->memoSlot >= 0) {
+            atomicAdd(&invariantMemoMetrics[arena->ordinal][arena->memoSlot].words,
+                    (unsigned long long) words);
+        }
+        if (arena->ordinal < diagnosticOrdinals && arena->opcode < diagnosticOpcodes) {
+            auto& metric = invariantMetrics[arena->ordinal][arena->opcode];
+            atomicAdd(&metric.words, (unsigned long long) words);
+            atomicMax(&metric.high, arena->allocated);
+        }
+#endif
+        if (words <= arena->end - arena->next) {
+            *outOffset = arena->next;
+            arena->next += words;
+            return true;
+        }
+        // Larger predicates may still allocate from the ordinary segment heap.
+        heapTop = arena->sharedTop;
+        heapWords = ~heapWords;
+    }
     const int off = atomicAdd(heapTop, words);
-    if (off < 0 || off + words > heapWords) return false;
+    if (off < 0 || off > heapWords - words) return false;
     *outOffset = off;
     return true;
 }
@@ -3230,6 +3365,54 @@ __device__ bool gpuTlaSetContainsInt(const GpuTlaValueRef setRef, int value) {
     return false;
 }
 
+// Keep the same supported base types and size bound as the value-producing
+// SUBSET instruction. The boolean consumer does not need an allocated set.
+__device__ int gpuTlaPowersetBaseStatus(const GpuTlaValueRef base) {
+    const long long header = gpuTlaHeader(base);
+    long long size;
+    switch (gpuTlaTag(header)) {
+    case GPU_TLA_TAG_SET_ENUM:
+        size = gpuTlaArity(header);
+        break;
+    case GPU_TLA_TAG_INTERVAL:
+        size = (long long) gpuTlaPayload(base, 1) - (long long) gpuTlaPayload(base, 0) + 1;
+        break;
+    default:
+        return GPU_TLA_IR_STATUS_TYPE_ERROR;
+    }
+    return size <= 16 ? GPU_TLA_IR_STATUS_OK : GPU_TLA_IR_STATUS_CAPACITY_EXCEEDED;
+}
+
+__device__ bool gpuTlaPowersetMember(const GpuTlaValueRef element, const GpuTlaValueRef base) {
+    const long long header = gpuTlaHeader(element);
+    switch (gpuTlaTag(header)) {
+    case GPU_TLA_TAG_SET_ENUM:
+        for (int i = 0; i < gpuTlaArity(header); ++i) {
+            if (!gpuTlaMember(gpuTlaChild(element, i), base)) return false;
+        }
+        return true;
+    case GPU_TLA_TAG_INTERVAL: {
+        const long long low = (int) gpuTlaPayload(element, 0);
+        const long long high = (int) gpuTlaPayload(element, 1);
+        if (high - low + 1 > 16) return false; // The base has at most 16 elements.
+        for (long long i = low; i <= high; ++i) {
+            if (!gpuTlaSetContainsInt(base, (int) i)) return false;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+template<bool PowersetRange = false>
+__device__ __forceinline__ bool gpuTlaFunctionRangeMember(
+        const GpuTlaValueRef value, const GpuTlaValueRef range) {
+    if constexpr (PowersetRange) return gpuTlaPowersetMember(value, range);
+    return gpuTlaMember(value, range);
+}
+
+template<bool PowersetRange = false>
 __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
         const GpuTlaValueRef domainSet, const GpuTlaValueRef rangeSet) {
     const long long header = gpuTlaHeader(function);
@@ -3241,7 +3424,7 @@ __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
     if (tag == GPU_TLA_TAG_TUPLE) {
         for (int i = 0; i < arity; i++) {
             if (!gpuTlaSetContainsInt(domainSet, i + 1)
-                    || !gpuTlaMember(gpuTlaChild(function, i), rangeSet)) return false;
+                    || !gpuTlaFunctionRangeMember<PowersetRange>(gpuTlaChild(function, i), rangeSet)) return false;
         }
         return true;
     }
@@ -3257,7 +3440,7 @@ __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
             value.heap = function.heap;
             value.offset = (int) gpuTlaPayload(function, 2 + i);
             if (!gpuTlaSetContainsInt(domainSet, low + i)
-                    || !gpuTlaMember(value, rangeSet)) return false;
+                    || !gpuTlaFunctionRangeMember<PowersetRange>(value, rangeSet)) return false;
         }
         return high < low ? arity == 0 : high - low + 1 == arity;
     }
@@ -3270,7 +3453,7 @@ __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
         value.heap = function.heap;
         value.offset = (int) gpuTlaPayload(function, arity + i);
         if (!gpuTlaMember(domain, domainSet)
-                || !gpuTlaMember(value, rangeSet)) return false;
+                || !gpuTlaFunctionRangeMember<PowersetRange>(value, rangeSet)) return false;
     }
     return true;
 }
@@ -3752,9 +3935,12 @@ __device__ void gpuTlaNestedCursorInit(GpuTlaNestedCursor* cursor) {
     }
 }
 
-__device__ bool gpuTlaNestedCursorAdvance(GpuTlaNestedCursor* cursor) {
+__device__ bool gpuTlaNestedCursorAdvance(GpuTlaNestedCursor* cursor, int outerStride = 1) {
     for (int level = cursor->levels - 1; level >= 0; level--) {
-        const int next = cursor->choices[level] + 1;
+        // A task covers one outer option. Its worker takes every outerStride-th
+        // option, and traverses dependent inner domains only after binding it.
+        const int stride = level == 0 ? outerStride : 1;
+        const long long next = (long long)cursor->choices[level] + stride;
         if (next < cursor->limits[level]) {
             cursor->choices[level] = next;
             cursor->levels = level + 1;
@@ -3780,11 +3966,11 @@ __device__ int gpuTlaNextBranchCandidate(const long long* relationTable, int rel
         const long long* exprProgram, const long long* exprStarts, const long long* exprLens,
         long long* heap, const long long* currentRoots, int varCount, int* heapTop, int heapWords,
         GpuTlaNestedCursor* cursor, long long* tempRoots, long long* localRoots,
-        bool allowRelationExists, bool* produced) {
+        bool allowRelationExists, bool* produced, int part = 0, int parts = 1) {
     *produced = false;
     while (!cursor->done) {
         if (cursor->started) {
-            if (!gpuTlaNestedCursorAdvance(cursor)) return GPU_TLA_SUCC_STATUS_OK;
+            if (!gpuTlaNestedCursorAdvance(cursor, parts)) return GPU_TLA_SUCC_STATUS_OK;
         } else {
             cursor->started = 1;
         }
@@ -3839,8 +4025,12 @@ __device__ int gpuTlaNextBranchCandidate(const long long* relationTable, int rel
                     keep = false;
                     break;
                 }
+                if (enumLevel == 0 && part >= size) {
+                    cursor->done = 1;
+                    return GPU_TLA_SUCC_STATUS_OK;
+                }
                 if (enumLevel >= cursor->levels) {
-                    cursor->choices[enumLevel] = 0;
+                    cursor->choices[enumLevel] = enumLevel == 0 ? part : 0;
                     cursor->levels = enumLevel + 1;
                 }
                 cursor->limits[enumLevel] = size;
@@ -3889,10 +4079,10 @@ template<bool HasCalls = false>
 __device__ int gpuTlaNextNestedCandidate(const long long* opTable, int opStart, int opCount,
         const long long* exprProgram, const long long* exprStarts, const long long* exprLens,
         long long* heap, const long long* currentRoots, int varCount, int* heapTop, int heapWords,
-        GpuTlaNestedCursor* cursor, long long* tempRoots, long long* localRoots, bool* produced) {
+        GpuTlaNestedCursor* cursor, long long* tempRoots, long long* localRoots, bool* produced, int part = 0, int parts = 1) {
     return gpuTlaNextBranchCandidate<HasCalls>(NULL, 0, opTable, 0, opStart, opCount,
             exprProgram, exprStarts, exprLens, heap, currentRoots, varCount, heapTop, heapWords,
-            cursor, tempRoots, localRoots, false, produced);
+            cursor, tempRoots, localRoots, false, produced, part, parts);
 }
 
 struct GpuTlaRelationCursor {
@@ -4268,6 +4458,11 @@ static int gGenericHashCapacity = 0;
 static int gGenericHostCurrentSize = 0;
 static int gGenericDepth = 0;
 static int gGenericPeakHeapWords = 0;
+struct GpuNextTask {
+    int branch, firstOption, optionStride;
+};
+static GpuNextTask* gGenericNextTasks = nullptr;
+static int gGenericNextTaskCount = 0;
 static long long* gGenericResidentBranch = NULL;
 static long long* gGenericResidentOp = NULL;
 static long long* gGenericResidentExprProgram = NULL;
@@ -4567,6 +4762,13 @@ struct SemanticVisitedLayout {
     size_t pages, keyBytes, digestBytes, idBytes, pointerBytes, totalBytes;
 };
 
+static bool gLegacy64KeyOnly = false;
+
+static bool checkedOptionEnabled(const char* name) {
+    const char* value = getenv(name);
+    return value != nullptr && strcmp(value, "1") == 0;
+}
+
 static bool semanticAddSize(size_t* total, size_t count, size_t width) {
     if (width != 0 && count > SIZE_MAX / width) return false;
     const size_t bytes = count * width;
@@ -4582,14 +4784,15 @@ static bool semanticVisitedLayoutBytes(int capacity, int shift, int mode,
     if (capacity <= 0 || (capacity & (capacity - 1)) != 0
             || shift < 12 || shift > 24 || mode < 0 || mode > 2) return false;
     const size_t pageSize = (size_t) 1U << shift;
+    const bool hasDigest = mode != 2 && !(mode == 1 && gLegacy64KeyOnly);
     out->pages = ((size_t) capacity - 1U) / pageSize + 1U;
     if (!semanticAddSize(&out->keyBytes, capacity, sizeof(unsigned long long))
-            || !semanticAddSize(&out->digestBytes, mode == 2 ? 0 : capacity,
+            || !semanticAddSize(&out->digestBytes, hasDigest ? capacity : 0,
                     sizeof(unsigned long long))
             || !semanticAddSize(&out->idBytes, capacity, sizeof(int))
             || !semanticAddSize(&out->pointerBytes, out->pages,
                     sizeof(unsigned long long*) + sizeof(int*)
-                            + (mode == 2 ? 0 : sizeof(unsigned long long*)))
+                            + (hasDigest ? sizeof(unsigned long long*) : 0))
             || !semanticAddSize(&out->totalBytes, 1, out->keyBytes)
             || !semanticAddSize(&out->totalBytes, 1, out->digestBytes)
             || !semanticAddSize(&out->totalBytes, 1, out->idBytes)
@@ -4617,6 +4820,7 @@ static size_t genericResidentAllocationBytes(size_t* heapBytes, size_t* rootsByt
     const size_t varCount = (size_t) gGenericVarCount;
     *heapBytes = (size_t) gGenericHeapWords * sizeof(long long)
             * (gGenericGcEnabled ? 2U : 1U);
+    *heapBytes += (size_t) gInvariantLanes * invariantSliceWords * sizeof(long long);
     *rootsBytes = maxStates * varCount * sizeof(int) * 2U;
     *scanBytes = maxStates * sizeof(int) * 2U;
     *frontierBytes = maxStates * sizeof(int) * 2U;
@@ -4670,6 +4874,12 @@ static void genericResidentThrowPreflightError(JNIEnv* env, size_t requestedByte
 }
 
 static void freeGenericResidentProgram() {
+    const bool noProjection = false;
+    cudaMemcpyToSymbol(dInvariantDependencyProjection, &noProjection, sizeof(noProjection));
+    cudaMemcpyToSymbol(dPreviouslyCheckedInputs, &noProjection, sizeof(noProjection));
+    if (gGenericNextTasks) cudaFree(gGenericNextTasks);
+    gGenericNextTasks = nullptr;
+    gGenericNextTaskCount = 0;
     if (gGenericResidentBranch) cudaFree(gGenericResidentBranch);
     if (gGenericResidentOp) cudaFree(gGenericResidentOp);
     if (gGenericResidentExprProgram) cudaFree(gGenericResidentExprProgram);
@@ -4832,6 +5042,16 @@ static cudaError_t initializeFingerprintTraversal(int stride, int slots, bool tr
     gFingerprintSortSlots = slots;
     gPendingFingerprintTraversalTrace = trace;
     cudaError_t error = bytes ? cudaMalloc(&gFingerprintSortWords, bytes) : cudaSuccess;
+    // A cache allocation is optional. The original sorting workspace remains usable.
+    if (error == cudaSuccess && bytes && gGenericGpuSegmented
+            && cudaMalloc(&gFingerprintOrderCache,
+                    fingerprintOrderCacheSlots * sizeof(FingerprintOrderCacheEntry)) != cudaSuccess) {
+        gFingerprintOrderCache = nullptr;
+    }
+    if (error == cudaSuccess) error = cudaMemcpyToSymbol(dFingerprintOrderCache,
+            &gFingerprintOrderCache, sizeof(gFingerprintOrderCache));
+    const long long* noHeap = nullptr;
+    if (error == cudaSuccess) error = cudaMemcpyToSymbol(dFingerprintOrderHeap, &noHeap, sizeof(noHeap));
     const int zero = 0;
     const unsigned long long hits[2] = {};
     if (error == cudaSuccess) error = cudaMemcpyToSymbol(dFingerprintSortWords, &gFingerprintSortWords, sizeof(gFingerprintSortWords));
@@ -4854,6 +5074,11 @@ static void freeSemanticRuntime() {
         cudaMemcpyToSymbol(dFingerprintTraversalTrace, &disabled, sizeof(disabled));
         if (gFingerprintSortWords) cudaFree(gFingerprintSortWords);
     }
+    if (gFingerprintOrderCache) {
+        cudaFree(gFingerprintOrderCache);
+        gFingerprintOrderCache = nullptr;
+        cudaMemcpyToSymbol(dFingerprintOrderCache, &gFingerprintOrderCache, sizeof(gFingerprintOrderCache));
+    }
     gFingerprintSortWords = NULL;
     gFingerprintSortStride = gFingerprintSortSlots = gPendingFingerprintSortStride = 0;
     gPendingFingerprintTraversalTrace = false;
@@ -4871,6 +5096,8 @@ static void freeSemanticRuntime() {
     gSemanticIdentityStarted = false;
     const int defaultIdentity = 0;
     cudaMemcpyToSymbol(dSemanticIdentityMode, &defaultIdentity, sizeof(defaultIdentity));
+    const bool disableResumableProbe = false;
+    cudaMemcpyToSymbol(dResumableVisitedProbe, &disableResumableProbe, sizeof(disableResumableProbe));
     if (gSemanticViewVariables) cudaFree(gSemanticViewVariables);
     if (gSemanticViewProgram) cudaFree(gSemanticViewProgram);
     gSemanticViewVariables = NULL;
@@ -4975,7 +5202,7 @@ static cudaError_t initializeSemanticRuntime() {
     SemanticVisitedLayout layout;
     if (!gSemanticIdentityConfigured || !semanticVisitedLayoutBytes(gGenericHashCapacity,
             gSemanticPendingPageShift, gSemanticIdentityMode, &layout)) return cudaErrorInvalidValue;
-    const bool hasDigest = gSemanticIdentityMode != 2;
+    const bool hasDigest = layout.digestBytes != 0;
     const char* hooks = getenv("TLC_GPU_CHECKED_TEST_HOOKS");
     const char* fail = getenv("TLC_GPU_CHECKED_TEST_VISITED_ALLOC_FAIL_AFTER");
     if (hooks && strcmp(hooks, "1") == 0 && fail) {
@@ -5094,6 +5321,7 @@ static cudaError_t initializeSemanticRuntime() {
     if (error == cudaSuccess) error = cudaMemcpyToSymbol(symbol, &(value), sizeof(value))
     SEMANTIC_SYMBOL_COPY(dSemanticModelCount, gSemanticPendingModelCount);
     SEMANTIC_SYMBOL_COPY(dSemanticIdentityMode, gSemanticIdentityMode);
+    SEMANTIC_SYMBOL_COPY(dLegacy64KeyOnly, gLegacy64KeyOnly);
     SEMANTIC_SYMBOL_COPY(dSemanticPermutationCount,
             gSemanticPendingPermutationCount);
     SEMANTIC_SYMBOL_COPY(dSemanticStringCount, stringCount);
@@ -5147,6 +5375,11 @@ static cudaError_t initializeSemanticRuntime() {
 }
 
 static void freeGenericResidentGpu() {
+    gGenerationLayout = 0;
+    gGenerationAdjacentSources = false;
+    gSizeGenerationByCapacity = false;
+    gPeakWordsPerSource = 0;
+    gPeakAcceptedPerSource = 0;
     freeSemanticRuntime();
     freeGpuSegmentedResources();
     freeGenericResidentProgram();
@@ -5252,6 +5485,84 @@ static bool genericResidentEnsureProgram(JNIEnv* env,
             gGenericHeap + gGenericBaseHeapWords, hConstant,
             (size_t) constantLen * sizeof(long long), cudaMemcpyHostToDevice);
 
+    const bool sourceScheduling = gSemanticPendingEnabled && !gGpuCaptureEdges
+            && gSemanticViewMode == 0 && gSemanticPendingPermutationCount == 1
+            && checkedOptionEnabled("TLC_GPU_CHECKED_SOURCE_SCHEDULING");
+    gGenericEnumParts = 1;
+    int splitExpressions = 0;
+    if (err == cudaSuccess && gGenericGpuSegmented) {
+        const int firstInvariant = gSemanticPendingInvariantExprFirst;
+        const int endInvariant = firstInvariant + (int) gSemanticPendingInvariantOrdinals.size();
+        for (int i = 0; i < exprCount; ++i) {
+            if ((i < firstInvariant || i >= endInvariant)
+                    && (hExprLens[i] & GPU_TLA_ENUM_PARTITION)) ++splitExpressions;
+        }
+        if (splitExpressions && !sourceScheduling) gGenericEnumParts = 4;
+        int projectedInvariants = 0;
+        for (int i = 0; i < exprCount; ++i) {
+            if (hExprLens[i] & GPU_TLA_INVARIANT_DEPENDENCIES) ++projectedInvariants;
+        }
+        const bool projection = projectedInvariants != 0;
+        err = cudaMemcpyToSymbol(dInvariantDependencyProjection, &projection, sizeof(projection));
+        if (getenv("TLC_GPU_NORMALIZED64_EVENTS") != NULL)
+            fprintf(stderr, "INVARIANT_PLAN projected=%d\n", projectedInvariants);
+        if (getenv("TLC_GPU_NORMALIZED64_EVENTS") != NULL)
+            fprintf(stderr, "NEXT_PLAN splitDomains=%d partitions=%d\n", splitExpressions, gGenericEnumParts);
+    }
+    // Every flat branch starts with the same source roots and a fresh local
+    // environment. The fixed work list describes disjoint branch and option
+    // ranges. Option cursors remain private, including for dependent domains.
+    if (err == cudaSuccess && gGenericGpuSegmented && !sourceScheduling && branchLen % 2 == 0
+            && branchLen >= 4 && hBranch[0] != GPU_TLA_RELATION_PACKAGE_MAGIC) {
+        constexpr int maxTasksPerSource = 32;
+        GpuNextTask tasks[maxTasksPerSource];
+        int taskCount = 0;
+        int splitBranches = 0;
+        bool tableFits = true;
+        for (int branch = 0; branch < branchLen / 2; ++branch) {
+            const auto opStart = hBranch[2 * branch];
+            const auto opCount = hBranch[2 * branch + 1];
+            if (opStart < 0 || opStart > opLen / 3 || opCount < 0
+                    || opCount > opLen / 3 - opStart) {
+                taskCount = 0;
+                break;
+            }
+            int stride = 1;
+            if (opCount > 0) {
+                const auto op = hOp[3 * opStart];
+                const auto expr = hOp[3 * opStart + 2];
+                if ((op == GPU_TLA_SUCC_ENUM || op == GPU_TLA_SUCC_ENUM_LOCAL
+                        || op == GPU_TLA_SUCC_ENUM_NESTED || op == GPU_TLA_SUCC_ENUM_LOCAL_NESTED)
+                        && expr >= 0 && expr < exprCount
+                        && (hExprLens[expr] & GPU_TLA_ENUM_PARTITION)) {
+                    stride = gGenericEnumParts;
+                }
+            }
+            if (stride > 1) ++splitBranches;
+            if (taskCount + stride > maxTasksPerSource) tableFits = false;
+            if (!tableFits) continue;
+            for (int option = 0; option < stride; ++option) {
+                tasks[taskCount++] = {branch, option, stride};
+            }
+        }
+        if (!tableFits) taskCount = 0;
+        const int branches = branchLen / 2;
+        gGenerationAdjacentSources = !taskCount && gGenericEnumParts > 1
+                && (gGenerationLayout == 1 || (gGenerationLayout == 2
+                        && splitBranches > 0 && splitBranches < branches - splitBranches));
+        if (getenv("TLC_GPU_NORMALIZED64_EVENTS") != nullptr)
+            fprintf(stderr, "NEXT_LAYOUT branches=%d split=%d taskTable=%d adjacentSources=%d\n",
+                    branches, splitBranches, taskCount, gGenerationAdjacentSources);
+        if (taskCount > 0) {
+            err = cudaMalloc(&gGenericNextTasks, taskCount * sizeof(GpuNextTask));
+            if (err == cudaSuccess) err = cudaMemcpy(gGenericNextTasks, tasks,
+                    taskCount * sizeof(GpuNextTask), cudaMemcpyHostToDevice);
+            if (err == cudaSuccess) gGenericNextTaskCount = taskCount;
+        }
+        if (getenv("TLC_GPU_NORMALIZED64_EVENTS") != nullptr)
+            fprintf(stderr, "NEXT_TASK_PLAN branches=%d tasksPerSource=%d\n",
+                    branchLen / 2, gGenericNextTaskCount);
+    }
     if (hBranch) env->ReleaseLongArrayElements(branchArray, hBranch, JNI_ABORT);
     if (hOp) env->ReleaseLongArrayElements(opArray, hOp, JNI_ABORT);
     if (hExprProgram) gGenericHasCalls = gpuTlaProgramHasCalls(reinterpret_cast<const long long*>(hExprProgram), exprProgramLen);
@@ -5363,7 +5674,10 @@ __device__ int semanticFindFingerprintLayout(long fp, unsigned long long digest)
     while (!done && probe < dSemanticVisitedCapacity) {
         const int slot = (int) ((hash + (unsigned long long) probe)
                 & (unsigned long long) (dSemanticVisitedCapacity - 1));
-        const int id = atomicAdd(semanticVisitedIdSlot(slot), 0);
+        int* idSlot = semanticVisitedIdSlot(slot);
+        const int id = dResumableVisitedProbe
+                ? cuda::atomic_ref<int, cuda::thread_scope_device>(*idSlot).load(cuda::memory_order_acquire)
+                : atomicAdd(idSlot, 0);
         if (id == 0) done = true;
         else if (id > 0) {
             if (atomicAdd(semanticVisitedKeySlot(slot), 0ULL) == key
@@ -5389,13 +5703,22 @@ __device__ int semanticFindOrInsertFingerprintLayout(long fp, unsigned long long
         const int slot = (int) ((hash + (unsigned long long) probe)
                 & (unsigned long long) (dSemanticVisitedCapacity - 1));
         int* idSlot = semanticVisitedIdSlot(slot);
+#ifdef TLC_VISITED_DIAGNOSTICS
+        atomicAdd(&dVisitedProbeCounters.probes, 1ULL);
+        atomicAdd(&dVisitedProbeCounters.cas, 1ULL);
+#endif
         const int id = atomicCAS(idSlot, 0, -1);
         if (id == 0) {
             result = atomicAdd(dSemanticNextStableId, 1) + 1;
             atomicExch(semanticVisitedKeySlot(slot), key);
             if (HasDigest) atomicExch(semanticVisitedDigestSlot(slot), digest);
-            __threadfence();
-            atomicExch(idSlot, result);
+            if (dResumableVisitedProbe) {
+                cuda::atomic_ref<int, cuda::thread_scope_device>(*idSlot)
+                        .store(result, cuda::memory_order_release);
+            } else {
+                __threadfence();
+                atomicExch(idSlot, result);
+            }
             *inserted = true;
             done = true;
         } else if (id > 0) {
@@ -5410,8 +5733,73 @@ __device__ int semanticFindOrInsertFingerprintLayout(long fp, unsigned long long
     return result;
 }
 
+// The legacy64 digest is always zero. The slot ID publishes the immutable key.
+template<bool Insert>
+__device__ int semanticResumeLegacy64Probe(unsigned long long key, unsigned long long hash,
+        int& probe, int* overflow, bool* inserted) {
+    int result = -1;
+    bool done = false;
+    bool tryRememberedSlot = Insert;
+#ifdef TLC_VISITED_DIAGNOSTICS
+    bool contended = false;
+    const int firstProbe = probe;
+#endif
+    while (!done && probe < dSemanticVisitedCapacity) {
+        const int slot = (int)((hash + (unsigned long long)probe)
+                & (unsigned long long)(dSemanticVisitedCapacity - 1));
+        cuda::atomic_ref<int, cuda::thread_scope_device> idSlot(*semanticVisitedIdSlot(slot));
+#ifdef TLC_VISITED_DIAGNOSTICS
+        atomicAdd(&dVisitedProbeCounters.probes, 1ULL);
+#endif
+        int id = tryRememberedSlot ? 0 : idSlot.load(cuda::memory_order_acquire);
+        tryRememberedSlot = false;
+        if (id > 0) {
+            cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> keySlot(
+                    *semanticVisitedKeySlot(slot));
+            if (keySlot.load(cuda::memory_order_relaxed) == key) {
+                result = id;
+                done = true;
+            } else {
+                ++probe;
+            }
+        } else if (id == 0) {
+            if constexpr (!Insert) {
+                // Keep the empty slot available while the invariant runs.
+                done = true;
+            } else {
+#ifdef TLC_VISITED_DIAGNOSTICS
+                atomicAdd(&dVisitedProbeCounters.cas, 1ULL);
+#endif
+                if (idSlot.compare_exchange_strong(id, -1,
+                        cuda::memory_order_relaxed, cuda::memory_order_relaxed)) {
+                    result = atomicAdd(dSemanticNextStableId, 1) + 1;
+                    atomicExch(semanticVisitedKeySlot(slot), key);
+                    if (!dLegacy64KeyOnly) atomicExch(semanticVisitedDigestSlot(slot), 0ULL);
+                    idSlot.store(result, cuda::memory_order_release);
+                    *inserted = true;
+                    done = true;
+                } else {
+#ifdef TLC_VISITED_DIAGNOSTICS
+                    contended = true;
+#endif
+                    // Re-read with acquire before comparing a winner's key.
+                }
+            }
+        }
+        // The reserving lane publishes before contenders retry the loop.
+    }
+    if constexpr (Insert) {
+        if (result < 0) atomicExch(overflow, 1);
+#ifdef TLC_VISITED_DIAGNOSTICS
+        if (contended) atomicAdd(&dVisitedProbeCounters.resumed, 1ULL);
+        if (probe != firstProbe) atomicAdd(&dVisitedProbeCounters.resumedPastSlot, 1ULL);
+#endif
+    }
+    return result;
+}
+
 __device__ int semanticFindFingerprint(long fp, unsigned long long digest) {
-    if (dSemanticIdentityMode == 2) {
+    if (dSemanticIdentityMode == 2 || dLegacy64KeyOnly) {
         if (digest != 0ULL) return -1;
         return semanticFindFingerprintLayout<false>(fp, digest);
     }
@@ -5420,7 +5808,7 @@ __device__ int semanticFindFingerprint(long fp, unsigned long long digest) {
 
 __device__ int semanticFindOrInsertFingerprint(long fp, unsigned long long digest,
         int* overflow, bool* inserted) {
-    if (dSemanticIdentityMode == 2) {
+    if (dSemanticIdentityMode == 2 || dLegacy64KeyOnly) {
         if (digest != 0ULL) {
             *inserted = false;
             atomicExch(overflow, 1);
@@ -5590,7 +5978,9 @@ __device__ bool normalizedValue64(const GpuSemanticRef& value,
     }
 }
 
+#define TLC_SEGMENT_FINGERPRINT_ORDER_CACHE
 #include "GPUCheckedFingerprintPresort.cuh"
+#undef TLC_SEGMENT_FINGERPRINT_ORDER_CACHE
 
 __device__ __forceinline__ bool fingerprintUsesPresort() {
     const bool presort = dFingerprintSortStride != 0;
@@ -5831,6 +6221,21 @@ __global__ void genericResidentSnapshotRootsKernel(const int* stateRoots, const 
     snapshotRoots[index] = stateRoots[(size_t) stateIndex * varCount + var];
 }
 
+// Only the winner of the status CAS owns this witness. Host reads it after
+// the whole compute stream completes and before the segment heap is reused.
+struct CheckedPropertyWitness {
+    int property, source, roots[128];
+};
+__device__ CheckedPropertyWitness dCheckedPropertyWitness;
+
+__device__ __noinline__ void genericCheckedFailProperty(int* status, int kind,
+        int property, int source, const long long* roots, int vars) {
+    if (atomicCAS(status, GPU_TLA_SUCC_STATUS_OK, kind) != GPU_TLA_SUCC_STATUS_OK) return;
+    dCheckedPropertyWitness.property = property;
+    dCheckedPropertyWitness.source = source;
+    for (int v = 0; v < vars; ++v) dCheckedPropertyWitness.roots[v] = (int)roots[v];
+}
+
 template<bool HasCalls = false>
 __device__ bool genericCheckedEvaluateActionProperties(
         const long long* exprProgram, const long long* exprStarts,
@@ -5857,10 +6262,8 @@ __device__ bool genericCheckedEvaluateActionProperties(
             return false;
         }
         if (boolOut == 0LL) {
-            atomicCAS(edgeControl->propertyViolationOrdinal, -1, property);
-            atomicCAS(edgeControl->failureSource, -1, sourceOrdinal);
-            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
-                    GPU_TLA_SUCC_STATUS_ACTION_PROPERTY_VIOLATED);
+            genericCheckedFailProperty(statusOut, GPU_TLA_SUCC_STATUS_ACTION_PROPERTY_VIOLATED,
+                    property, sourceOrdinal, nextRoots, varCount);
             return false;
         }
     }
@@ -6260,38 +6663,204 @@ __device__ int semanticSnapshotIsolationCached(const long long* heap,
     return semanticSnapshotIsolation(heap, roots, varCount);
 }
 
+__device__ bool gpuTlaCooperativeSubset(const long long* program, const long long* heap,
+        const long long* roots, unsigned int peers, long long* locals, long long* result,
+        bool powersetMember) {
+    const GpuTlaValueRef left{heap, (int) (program[0] == GPU_TLA_IR_LOAD_VAR
+            ? roots[program[1]] : program[1])};
+    const int rhs = powersetMember ? 2 : 6;
+    const GpuTlaValueRef right{heap, (int) (program[rhs] == GPU_TLA_IR_LOAD_VAR
+            ? roots[program[rhs + 1]] : program[rhs + 1])};
+    if (powersetMember && gpuTlaPowersetBaseStatus(right) != GPU_TLA_IR_STATUS_OK) return false;
+    const auto header = gpuTlaHeader(left);
+    if (gpuTlaTag(header) != GPU_TLA_TAG_SET_ENUM) return false;
+    const int lane = threadIdx.x % warpSize;
+    const int rank = __popc(peers & ((1U << lane) - 1U));
+    const int width = __popc(peers);
+    const int arity = gpuTlaArity(header);
+    bool subset = true;
+    for (int i = rank; i < arity && subset; i += width)
+        subset = gpuTlaMember(gpuTlaChild(left, i), right);
+    *result = __all_sync(peers, subset);
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+    if (powersetMember && rank == 0) {
+        atomicAdd(&powersetLanes, (unsigned long long) width);
+        atomicAdd(&powersetElements, (unsigned long long) arity);
+    }
+#endif
+    if (!powersetMember && *result && arity > 0) {
+        const int local = static_cast<unsigned long long>(program[3]) >> 32;
+        locals[local] = gpuTlaChild(left, arity - 1).offset;
+    }
+    return true;
+}
+
+// Use the previously checked function when its domain and all other values
+// are reference-identical. Offset comparisons are local to one immutable heap.
+__device__ bool gpuTlaCheckFunctionUpdate(const long long* program, const long long* heap,
+        const long long* currentRoots, const long long* nextRoots, long long* result) {
+    for (int pc = 2; pc <= 4; pc += 2) {
+        if (program[pc] == GPU_TLA_IR_LOAD_VAR
+                && currentRoots[program[pc + 1]] != nextRoots[program[pc + 1]]) return false;
+    }
+    const GpuTlaValueRef before{heap, (int) currentRoots[program[1]]};
+    const GpuTlaValueRef after{heap, (int) nextRoots[program[1]]};
+    const long long header = gpuTlaHeader(before);
+    if (header != gpuTlaHeader(after)) return false;
+    const int count = gpuTlaArity(header);
+    int firstValue = 0;
+    if (gpuTlaTag(header) == GPU_TLA_TAG_FCN_RCD) {
+        if (gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_INTERVAL) {
+            if (gpuTlaPayload(before, 0) != gpuTlaPayload(after, 0)
+                    || gpuTlaPayload(before, 1) != gpuTlaPayload(after, 1)) return false;
+            firstValue = 2;
+        } else if (gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_EXPLICIT) {
+            for (int i = 0; i < count; ++i) {
+                if (gpuTlaPayload(before, i) != gpuTlaPayload(after, i)) return false;
+            }
+            firstValue = count;
+        } else {
+            return false;
+        }
+    } else if (gpuTlaTag(header) != GPU_TLA_TAG_TUPLE) {
+        return false;
+    }
+    int changed = -1;
+    for (int i = firstValue; i < firstValue + count; ++i) {
+        if (gpuTlaPayload(before, i) == gpuTlaPayload(after, i)) continue;
+        if (changed >= 0) return false;
+        changed = i;
+    }
+    if (changed < 0) {
+        *result = 1;
+        return true;
+    }
+    const GpuTlaValueRef range{heap, (int) (program[4] == GPU_TLA_IR_LOAD_VAR
+            ? nextRoots[program[5]] : program[5])};
+    const GpuTlaValueRef value{heap, (int) gpuTlaPayload(after, changed)};
+    *result = program[6] == GPU_TLA_IR_FCN_POWERSET_MEMBER
+            ? gpuTlaPowersetMember(value, range) : gpuTlaMember(value, range);
+    return true;
+}
+
 template<bool HasCalls = false>
 __device__ bool genericCheckedEvaluateSemanticInvariants(
         const long long* exprProgram, const long long* exprStarts,
         const long long* exprLens, long long* heap,
-        const long long* nextRoots, int varCount, int sourceOrdinal,
+        const long long* currentRoots, const long long* nextRoots, int varCount, int sourceOrdinal,
         int* heapTop, int heapWords, GpuCheckedEdgeControl* edgeControl,
-        int* statusOut) {
+        int* statusOut, InvariantSourceMemo* sourceMemo) {
     if (!dSemanticEnabled) return true;
     long long localRoots[64];
     for (int i = 0; i < 64; i++) localRoots[i] = -1LL;
-    for (int invariant = 0; invariant < dSemanticInvariantCount;
-            invariant++) {
+    for (int invariant = 0; invariant < dSemanticInvariantCount; ++invariant) {
+        const int expression = dSemanticInvariantExprFirst + invariant;
+        const auto descriptor = static_cast<unsigned long long>(exprLens[expression]);
+        // The input frontier was published after successful GPU checks.
+        // The compiler proves that these expressions read only the indicated
+        // state roots and constants. Equal offsets here refer to the same
+        // immutable objects in the current segment's heap.
+        const bool powersetMember = (descriptor & GPU_TLA_INVARIANT_SUBSET) != 0
+                && (descriptor & GPU_TLA_INVARIANT_NO_ALLOC) != 0;
+        if (currentRoots != NULL && (descriptor & GPU_TLA_INVARIANT_DEPENDENCIES)
+                && (powersetMember || !(descriptor & GPU_TLA_INVARIANT_SUBSET))) {
+            unsigned int reads = (descriptor >> 42) & ((1U << 19) - 1U);
+            while (reads != 0) {
+                const int root = __ffs(reads) - 1;
+                if (currentRoots[root] != nextRoots[root]) break;
+                reads &= reads - 1;
+            }
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            atomicAdd(&invariantReuseChecks, 1ULL);
+            if (reads == 0) atomicAdd(&invariantReused, 1ULL);
+#endif
+            if (reads == 0) continue;
+        }
+        if (currentRoots != NULL && (descriptor & GPU_TLA_INVARIANT_FUNCTION_UPDATE)) {
+            long long result;
+            const bool checked = gpuTlaCheckFunctionUpdate(exprProgram + exprStarts[expression],
+                    heap, currentRoots, nextRoots, &result);
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            atomicAdd(&invariantReuseChecks, 1ULL);
+            if (checked) atomicAdd(&invariantReused, 1ULL);
+#endif
+            if (checked) {
+                if (result) continue;
+                genericCheckedFailProperty(statusOut, GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED,
+                        dSemanticInvariantOrdinals[invariant], sourceOrdinal, nextRoots, varCount);
+                return false;
+            }
+        }
+#if __CUDA_ARCH__ >= 700
+        const bool projected = (descriptor & GPU_TLA_INVARIANT_DEPENDENCIES) != 0;
+        unsigned int peers = __activemask();
+        if (projected) {
+            peers = __match_any_sync(peers, invariant);
+            unsigned int reads = (descriptor >> 42) & ((1U << 19) - 1U);
+            while (reads && (peers & (peers - 1))) {
+                const int root = __ffs(reads) - 1;
+                reads &= reads - 1;
+                peers = __match_any_sync(peers, static_cast<int>(nextRoots[root]));
+            }
+        }
+        const int leader = __ffs(peers) - 1;
+        bool evaluate = !projected || leader == threadIdx.x % warpSize;
+#else
+        const bool evaluate = true;
+#endif
         long long valueOffset = -1LL;
         long long boolOut = 0LL;
-        const int evalStatus = gpuTlaEvalExprRef<HasCalls>(exprProgram, exprStarts,
-                exprLens, dSemanticInvariantExprFirst + invariant, heap,
-                nextRoots, nextRoots, varCount, localRoots, 64,
-                &valueOffset, &boolOut, heapTop, heapWords);
-        if (evalStatus != GPU_TLA_IR_STATUS_OK) {
-            gpuTlaPublishEvalStatus(statusOut, evalStatus);
-            return false;
+        int evalStatus = GPU_TLA_IR_STATUS_OK;
+        bool cooperative = false;
+#if __CUDA_ARCH__ >= 700
+        if (projected && (descriptor & GPU_TLA_INVARIANT_SUBSET)) {
+            cooperative = gpuTlaCooperativeSubset(exprProgram + exprStarts[expression],
+                    heap, nextRoots, peers, localRoots, &boolOut, powersetMember);
+            // The original quantifier materializes interval members and
+            // updates a local slot. Keep that behavior for each participant.
+            if (!cooperative) evaluate = true;
         }
-        if (boolOut == 0LL) {
-            if (edgeControl != NULL) {
-                atomicCAS(edgeControl->propertyViolationOrdinal, -1,
-                        dSemanticInvariantOrdinals[invariant]);
-                atomicCAS(edgeControl->failureSource, -1, sourceOrdinal);
+#endif
+        if (evaluate && !cooperative) {
+            const int lane = blockDim.x * blockIdx.x + threadIdx.x;
+            const bool privateSlice = lane < dInvariantLanes
+                    && !(descriptor & GPU_TLA_INVARIANT_NO_ALLOC);
+            const int slice = privateSlice ? heapWords + lane * invariantSliceWords : 0;
+            InvariantArena arena = {slice, privateSlice ? slice + invariantSliceWords : 0, heapTop};
+            arena.sourceMemo = sourceMemo;
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            arena.ordinal = invariant;
+            if (invariant < diagnosticOrdinals) atomicAdd(&invariantInvocations[invariant], 1ULL);
+#endif
+            evalStatus = gpuTlaEvalExprRef<HasCalls>(exprProgram, exprStarts,
+                    exprLens, expression, heap, nextRoots, nextRoots, varCount,
+                    localRoots, 64, &valueOffset, &boolOut,
+                    privateSlice ? &arena.next : heapTop, privateSlice ? ~heapWords : heapWords);
+        }
+        if (evaluate) {
+            if (evalStatus != GPU_TLA_IR_STATUS_OK) {
+                gpuTlaPublishEvalStatus(statusOut, evalStatus);
+            } else if (!boolOut) {
+                genericCheckedFailProperty(statusOut, GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED,
+                        dSemanticInvariantOrdinals[invariant], sourceOrdinal, nextRoots, varCount);
             }
-            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
-                    GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED);
-            return false;
         }
+#if defined(TLC_INVARIANT_DIAGNOSTICS) && __CUDA_ARCH__ >= 700
+        if (projected && leader == threadIdx.x % warpSize) {
+            atomicAdd(&projectedCandidates, (unsigned long long) __popc(peers));
+            atomicAdd(&projectedWaves, 1ULL);
+            if (cooperative) atomicAdd(&cooperativeWaves, 1ULL);
+        }
+#endif
+        const bool passed = evalStatus == GPU_TLA_IR_STATUS_OK && boolOut;
+#if __CUDA_ARCH__ >= 700
+        // The leader performs the check on its real candidate. On failure
+        // it publishes that candidate before its peers leave this invariant.
+        if (projected && (cooperative || !(descriptor & GPU_TLA_INVARIANT_SUBSET))) {
+            if (!__shfl_sync(peers, static_cast<int>(passed), leader)) return false;
+        } else
+#endif
+        if (!passed) return false;
     }
     if (dSemanticSnapshotOrdinal >= 0) {
         const int valid = semanticSnapshotIsolationCached(heap, nextRoots,
@@ -6303,17 +6872,48 @@ __device__ bool genericCheckedEvaluateSemanticInvariants(
             return false;
         }
         if (valid == 0) {
-            if (edgeControl != NULL) {
-                atomicCAS(edgeControl->propertyViolationOrdinal, -1,
-                        dSemanticSnapshotOrdinal);
-                atomicCAS(edgeControl->failureSource, -1, sourceOrdinal);
-            }
-            atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
-                    GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED);
+            genericCheckedFailProperty(statusOut, GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED,
+                    dSemanticSnapshotOrdinal, sourceOrdinal, nextRoots, varCount);
             return false;
         }
     }
     return true;
+}
+
+// Only identical immutable roots in this invocation share a successful check.
+// Includes variables omitted by VIEW. The current lane's edge is still staged.
+template<bool HasCalls>
+__device__ bool genericCheckedBatchInvariants(
+        const long long* program, const long long* starts, const long long* lens,
+        long long* heap, const long long* currentRoots, const long long* roots, int vars, int source,
+        int* top, int words, GpuCheckedEdgeControl* edges, int* status,
+        InvariantSourceMemo* sourceMemo) {
+    if (!dSemanticInvariantCount && dSemanticSnapshotOrdinal < 0) return true;
+    if (dInvariantDependencyProjection)
+        return genericCheckedEvaluateSemanticInvariants<HasCalls>(program, starts, lens,
+                heap, currentRoots, roots, vars, source, top, words, edges, status, sourceMemo);
+#if __CUDA_ARCH__ >= 700
+    unsigned peers = __activemask();
+    // Each refinement keeps exactly the lanes which agree on all roots so far.
+    for (int v = 0; v < vars && (peers & (peers - 1)); ++v)
+        peers = __match_any_sync(peers, (int)roots[v]);
+    const int leader = __ffs(peers) - 1;
+    const int lane = threadIdx.x % warpSize;
+    bool ok = true;
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+    if (lane == leader) {
+        atomicAdd(&checkedCandidateLanes, (unsigned long long)__popc(peers));
+        atomicAdd(&checkedLeaders, 1ULL);
+    }
+#endif
+    if (lane == leader)
+        ok = genericCheckedEvaluateSemanticInvariants<HasCalls>(program, starts, lens,
+                heap, NULL, roots, vars, source, top, words, edges, status, sourceMemo);
+    return __shfl_sync(peers, (int)ok, leader) != 0;
+#else
+    return genericCheckedEvaluateSemanticInvariants<HasCalls>(program, starts, lens,
+            heap, NULL, roots, vars, source, top, words, edges, status, sourceMemo);
+#endif
 }
 
 template<bool HasView, bool HasCalls = false>
@@ -6326,7 +6926,7 @@ __device__ int genericCheckedStageExplicitEdge(
         int varCount, int sourceOrdinal, int* heapTop, int heapWords,
         unsigned long long* visited, int hashCapacity, int* overflow,
         int* statusOut, GpuCheckedEdgeControl* edgeControl,
-        bool* inserted) {
+        bool* inserted, InvariantSourceMemo* sourceMemo) {
     if (edgeControl != NULL
             && sourceOrdinal < edgeControl->sourceCapacity) {
         atomicAdd(edgeControl->sourceSuccessorCounts + sourceOrdinal, 1);
@@ -6337,16 +6937,29 @@ __device__ int genericCheckedStageExplicitEdge(
         *inserted = false;
         return -1;
     }
-    if (!genericCheckedEvaluateSemanticInvariants<HasCalls>(exprProgram, exprStarts,
-            exprLens, heap, nextRoots, varCount, sourceOrdinal, heapTop,
-            heapWords, edgeControl, statusOut)) {
+    const bool resumeProbe = !HasView && dResumableVisitedProbe;
+    unsigned long long targetFp = 0ULL;
+    unsigned long long targetDigest = 0ULL;
+    unsigned long long targetHash = 0ULL;
+    int targetProbe = 0;
+    int targetId = -1;
+    if (resumeProbe) {
+        targetFp = gpuTlaStateFingerprint(heap, nextRoots, varCount);
+        targetHash = gpuTlaMix64(targetFp);
+        targetId = semanticResumeLegacy64Probe<false>(targetFp, targetHash, targetProbe, overflow, inserted);
+#ifdef TLC_VISITED_DIAGNOSTICS
+        if (targetId > 0) atomicAdd(&dVisitedProbeCounters.earlyHits, 1ULL);
+#endif
+    }
+    if (targetId < 0 && !genericCheckedBatchInvariants<HasCalls>(exprProgram, exprStarts, exprLens, heap,
+            dPreviouslyCheckedInputs ? currentRoots : NULL,
+            nextRoots, varCount, sourceOrdinal, heapTop, heapWords, edgeControl, statusOut, sourceMemo)) {
         *inserted = false;
         return -1;
     }
 
-    unsigned long long targetFp = 0ULL;
-    unsigned long long targetDigest = 0ULL;
-    if (!checkedStateFingerprint<HasView, HasCalls>(heap, nextRoots, varCount, &targetFp, &targetDigest)) {
+    if (!resumeProbe && !checkedStateFingerprint<HasView, HasCalls>(
+            heap, nextRoots, varCount, &targetFp, &targetDigest)) {
         atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
                 GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
         *inserted = false;
@@ -6414,8 +7027,16 @@ __device__ int genericCheckedStageExplicitEdge(
         record[5] = (long long) actionLabels;
     }
 
-    const int targetId = checkedFindOrInsertFingerprint(visited,
-            hashCapacity, (long) targetFp, targetDigest, overflow, inserted);
+    if (resumeProbe) {
+        *inserted = false;
+        if (targetId < 0) {
+            targetId = semanticResumeLegacy64Probe<true>(
+                    targetFp, targetHash, targetProbe, overflow, inserted);
+        }
+    } else {
+        targetId = checkedFindOrInsertFingerprint(visited,
+                hashCapacity, (long) targetFp, targetDigest, overflow, inserted);
+    }
     if (targetId < 0) return -1;
     if (edge >= 0) {
         edgeControl->records[(size_t) edge * GPU_CHECKED_EDGE_RECORD_WORDS + 2]
@@ -6615,6 +7236,7 @@ __device__ __noinline__ void genericResidentStepRelation(
         currentRoots[i] = stateRoots[(size_t) stateIndex * varCount + i];
     }
 
+    InvariantSourceMemo sourceMemo;
     GpuTlaRelationCursor cursor;
     int status = gpuTlaRelationCursorInit(&cursor, relationTable, relationWords,
             (int) relationTable[2], currentRoots, varCount);
@@ -6630,7 +7252,7 @@ __device__ __noinline__ void genericResidentStepRelation(
                 opTable, opWords, exprProgram, exprStarts, exprLens,
                 heap, currentRoots, tempRoots, varCount, sourceOrdinal,
                 heapTop, heapWords, visited, hashCapacity, overflow,
-                statusOut, edgeControl, &inserted) < 0) {
+                statusOut, edgeControl, &inserted, &sourceMemo) < 0) {
             status = *statusOut;
             break;
         }
@@ -6662,9 +7284,15 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
         unsigned long long* visited, int* overflow, int* statusOut, int* heapTop, int heapWords,
         unsigned long long* generated, int hashCapacity, int maxStates,
         int varCount, int sourceOrdinalBase,
-        GpuCheckedEdgeControl* edgeControl) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= currentSize) return;
+        GpuCheckedEdgeControl* edgeControl, int partitions = 1,
+        const GpuNextTask* tasks = nullptr, int taskCount = 0, bool adjacentSources = false) {
+    const int task = blockIdx.x * blockDim.x + threadIdx.x;
+    if (task >= currentSize * (tasks ? taskCount : partitions)) return;
+    // Arrange neighboring lanes on the same branch for different source states.
+    const bool sourcesFirst = tasks != nullptr || adjacentSources;
+    const int idx = sourcesFirst ? task % currentSize : task / partitions;
+    const int group = sourcesFirst ? task / currentSize : task % partitions;
+    const int part = tasks ? tasks[group].firstOption : group;
     const bool relationProgram = gpuTlaRelationPackageValid(branchTable, branchWords);
     if (varCount <= 0 || varCount > 128 || (!relationProgram && branchWords % 2 != 0)
             || opWords % 3 != 0) {
@@ -6698,8 +7326,10 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
     for (int i = 0; i < varCount; i++) currentRoots[i] = stateRoots[(size_t) stateIndex * varCount + i];
 
     int status = GPU_TLA_SUCC_STATUS_OK;
-    const int branchCount = branchWords / 2;
-    for (int b = 0; b < branchCount && status == GPU_TLA_SUCC_STATUS_OK; b++) {
+    InvariantSourceMemo sourceMemo;
+    const int firstBranch = tasks ? tasks[group].branch : 0;
+    const int branchLimit = tasks ? firstBranch + 1 : branchWords / 2;
+    for (int b = firstBranch; b < branchLimit && status == GPU_TLA_SUCC_STATUS_OK; b++) {
         const int opStart = (int) branchTable[2 * b];
         const int opCount = (int) branchTable[2 * b + 1];
         if (opStart < 0 || opCount < 0 || (opStart + opCount) * 3 > opWords) {
@@ -6707,6 +7337,16 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
             break;
         }
 
+        int parts = tasks ? tasks[group].optionStride : 1;
+        if (!tasks && partitions > 1 && opCount > 0) {
+            const int first = (int)opTable[3 * opStart];
+            if (first == GPU_TLA_SUCC_ENUM || first == GPU_TLA_SUCC_ENUM_LOCAL
+                    || first == GPU_TLA_SUCC_ENUM_LOCAL_NESTED || first == GPU_TLA_SUCC_ENUM_NESTED) {
+                const int expr = (int)opTable[3 * opStart + 2];
+                if (expr >= 0 && (exprLens[expr] & GPU_TLA_ENUM_PARTITION)) parts = partitions;
+            }
+        }
+        if (part >= parts) continue;
         if (gpuTlaBranchHasNestedEnum(opTable, opStart, opCount)) {
             GpuTlaNestedCursor cursor;
             gpuTlaNestedCursorInit(&cursor);
@@ -6714,8 +7354,11 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
                 bool produced = false;
                 status = gpuTlaNextNestedCandidate<HasCalls>(opTable, opStart, opCount,
                         exprProgram, exprStarts, exprLens, heap, currentRoots, varCount,
-                        heapTop, heapWords, &cursor, tempRoots, localRoots, &produced);
+                        heapTop, heapWords, &cursor, tempRoots, localRoots, &produced, part, parts);
                 if (status != GPU_TLA_SUCC_STATUS_OK || !produced) break;
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+                if (tasks) atomicAdd(&plannedNextCandidates, 1ULL);
+#endif
                 atomicAdd(generated, 1ULL);
                 bool inserted = false;
                 if (genericCheckedStageExplicitEdge<HasView, HasCalls>(NULL, 0, opTable,
@@ -6723,7 +7366,7 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
                         exprLens, heap, currentRoots, tempRoots, varCount,
                         sourceOrdinalBase + idx,
                         heapTop, heapWords, visited, hashCapacity, overflow,
-                        statusOut, edgeControl, &inserted) < 0) {
+                        statusOut, edgeControl, &inserted, &sourceMemo) < 0) {
                     status = *statusOut;
                     break;
                 }
@@ -6809,7 +7452,7 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
         constexpr int reusableLimit = 2;
         long long reusableResults[reusableLimit];
         unsigned int evaluated = 0;
-        for (long long combo = 0; combo < combinations; combo++) {
+        for (long long combo = part; combo < combinations; combo += parts) {
             for (int i = 0; i < varCount; i++) tempRoots[i] = currentRoots[i];
             for (int i = 0; i < 64; i++) localRoots[i] = -1LL;
             long long q = combo;
@@ -6894,6 +7537,9 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
             }
             if (!keep || status != GPU_TLA_SUCC_STATUS_OK) continue;
 
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+            if (tasks) atomicAdd(&plannedNextCandidates, 1ULL);
+#endif
             atomicAdd(generated, 1ULL);
             bool inserted = false;
             if (genericCheckedStageExplicitEdge<HasView, HasCalls>(NULL, 0, opTable, opWords,
@@ -6901,7 +7547,7 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
                     exprLens, heap, currentRoots, tempRoots, varCount,
                     sourceOrdinalBase + idx,
                     heapTop, heapWords, visited, hashCapacity, overflow,
-                    statusOut, edgeControl, &inserted) < 0) {
+                    statusOut, edgeControl, &inserted, &sourceMemo) < 0) {
                 status = *statusOut;
                 break;
             }
@@ -8001,6 +8647,8 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
         return;
     }
     gSemanticIdentityMode = identityMode;
+    gLegacy64KeyOnly = identityMode == 1
+            && checkedOptionEnabled("TLC_GPU_CHECKED_LEGACY64_KEY_ONLY");
     gSemanticIdentityConfigured = gSemanticPendingEnabled;
     gGenericMaxStates = (int) maxStates;
     gGenericVarCount = (int) varCount;
@@ -8024,6 +8672,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
         freeGenericResidentGpu();
         return;
     }
+    gInvariantLanes = gGenericGpuSegmented && !gSemanticPendingInvariantOrdinals.empty()
+            ? std::min({8192, gGenericBatchStates, gGpuSourceCapacity,
+                    (2147483647 - gGenericHeapWords) / invariantSliceWords,
+                    std::max(1, gGenericHeapWords / invariantSliceWords / 4)}) : 0;
     const int sortSlots = sortStride ? std::max(gGenericBatchStates, gGpuSourceCapacity) : 0;
     size_t sortBytes = 0;
     if (!semanticAddSize(&sortBytes, (size_t) sortStride, sizeof(int))
@@ -8146,7 +8798,8 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
 
     cudaError_t allocationErr = cudaSuccess;
     const char* allocationName = "heap";
-    if ((allocationErr = cudaMalloc(&gGenericHeap, (size_t) gGenericHeapWords * sizeof(long long))) != cudaSuccess) goto allocation_failed;
+    if ((allocationErr = cudaMemcpyToSymbol(dInvariantLanes, &gInvariantLanes, sizeof(int))) != cudaSuccess) goto allocation_failed;
+    if ((allocationErr = cudaMalloc(&gGenericHeap, ((size_t) gGenericHeapWords + (size_t) gInvariantLanes * invariantSliceWords) * sizeof(long long))) != cudaSuccess) goto allocation_failed;
     allocationName = "compact heap";
     if (gGenericGcEnabled && (allocationErr = cudaMalloc(&gGenericCompactHeap, (size_t) gGenericHeapWords * sizeof(long long))) != cudaSuccess) goto allocation_failed;
     allocationName = "state roots";
@@ -8523,7 +9176,7 @@ JNIEXPORT jlongArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticVisited
     // Fields: version,active,mode,layout,capacity,shift,key/digest/ID pages,
     // key/digest/ID/pointer bytes,expected/actual visited bytes,digest ptr present,
     // allocation count,CUDA free,total,effective stack. Historical query is unchanged.
-    jlong values[] = {1, active, gSemanticIdentityMode, active ? (gSemanticIdentityMode == 2 ? 2 : 1) : 0,
+    jlong values[] = {1, active, gSemanticIdentityMode, active ? (layout.digestBytes == 0 ? 2 : 1) : 0,
             active ? gGenericHashCapacity : 0, gSemanticPendingPageShift,
             (jlong) gSemanticVisitedKeyPageHost.size(), (jlong) gSemanticVisitedDigestPageHost.size(),
             (jlong) gSemanticVisitedIdPageHost.size(), (jlong) layout.keyBytes, (jlong) layout.digestBytes,
@@ -8939,9 +9592,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierLoadSe
     env->ReleaseLongArrayElements(rootsArray, hRoots, JNI_ABORT);
 }
 
-__global__ void gpuSegmentFillIndicesKernel(int* indices, int count) {
+__global__ void gpuSegmentFillIndicesKernel(int* indices, int count, bool previouslyChecked) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index < count) indices[index] = index;
+    if (index == 0) dPreviouslyCheckedInputs = previouslyChecked;
 }
 
 __device__ int gpuSegmentClaimShareSlot(int* keys, int capacity, int sourceOffset,
@@ -10202,6 +10856,51 @@ static bool gpuSegmentScheduleInput(JNIEnv* env, int slot,
 }
 
 
+static int genericHostObjectWords(long long header);
+
+// The failure path records just the reachable source and target DAG. Each
+// object is emitted once in the same word format used by CheckedValueEncoder.
+static bool gpuSegmentReportWitness(const CheckedPropertyWitness& witness, int sourceCount,
+        int heapTop) {
+    if (witness.source < 0 || witness.source >= sourceCount) return false;
+    std::vector<int> sourceRoots(gGenericVarCount);
+    if (cudaMemcpy(sourceRoots.data(), gGenericStateRoots + (size_t)witness.source * gGenericVarCount,
+            sourceRoots.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    std::vector<int> pending = sourceRoots;
+    pending.insert(pending.end(), witness.roots, witness.roots + gGenericVarCount);
+    fprintf(stderr, "GPU_WITNESS sourceRoots");
+    for (int offset : sourceRoots) fprintf(stderr, " %d", offset);
+    fprintf(stderr, "\nGPU_WITNESS targetRoots");
+    for (int v = 0; v < gGenericVarCount; ++v) fprintf(stderr, " %d", witness.roots[v]);
+    fputc('\n', stderr);
+    std::unordered_set<int> seen;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const int offset = pending[i];
+        if (!seen.insert(offset).second) continue;
+        long long header;
+        if (offset < 0 || offset >= heapTop || cudaMemcpy(&header, gGenericHeap + offset,
+                sizeof(header), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        const int words = genericHostObjectWords(header);
+        if (words <= 0 || words > heapTop - offset) return false;
+        std::vector<long long> object(words);
+        if (cudaMemcpy(object.data(), gGenericHeap + offset, words * sizeof(long long),
+                cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        fprintf(stderr, "GPU_WITNESS object %d", offset);
+        for (long long word : object) fprintf(stderr, " %lld", word);
+        fputc('\n', stderr);
+        int firstChild = words;
+        switch (gpuTlaTag(header)) {
+        case GPU_TLA_TAG_TUPLE: case GPU_TLA_TAG_SET_ENUM: firstChild = 1; break;
+        case GPU_TLA_TAG_RECORD: firstChild = 1 + gpuTlaArity(header); break;
+        case GPU_TLA_TAG_FCN_RCD:
+            firstChild = gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_INTERVAL ? 3 : 1;
+            break;
+        }
+        for (int child = firstChild; child < words; ++child) pending.push_back((int)object[child]);
+    }
+    return true;
+}
+
 static bool gpuSegmentProcessInput(JNIEnv* env, int inputSlot,
         int dynamicWords, int rootsLen, int fixedPrefixWords,
         int branchLen, int opLen, int exprProgramLen,
@@ -10210,7 +10909,8 @@ static bool gpuSegmentProcessInput(JNIEnv* env, int inputSlot,
         std::vector<GpuSegmentEdgeBatch>& edgeBatches,
         GpuSegmentEdgeBatch& currentEdgeBatch,
         GpuSegmentPendingEdgeCopy* pendingEdges, int sourceBase,
-        int* sequence, jobject csrConsumer, jmethodID csrAcceptMethod) {
+        int* sequence, jobject csrConsumer, jmethodID csrAcceptMethod,
+        bool directInput) {
     const int stateCount = rootsLen / gGenericVarCount;
     const int edgeSlot = gGpuCompactEdges ? inputSlot : 0;
     if (gGpuCompactEdges) gpuSegmentWaitForCsrSlot(edgeSlot);
@@ -10218,20 +10918,22 @@ static bool gpuSegmentProcessInput(JNIEnv* env, int inputSlot,
             ? gGpuEdgeControl : gGpuEdgeControlAlt;
     long long* activeEdgeRecords = edgeSlot == 0
             ? gGpuEdgeRecords : gGpuEdgeRecordsAlt;
-    cudaError_t err = cudaStreamWaitEvent(gGpuComputeStream,
-            gGpuInputReady[inputSlot], 0);
-    if (err == cudaSuccess && dynamicWords > 0) {
+    cudaError_t err = cudaSuccess;
+    if (!directInput) {
+        err = cudaStreamWaitEvent(gGpuComputeStream, gGpuInputReady[inputSlot], 0);
+    }
+    if (!directInput && err == cudaSuccess && dynamicWords > 0) {
         err = cudaMemcpyAsync(gGenericHeap + fixedPrefixWords,
                 gGpuInputHeap[inputSlot],
                 (size_t) dynamicWords * sizeof(long long), cudaMemcpyDeviceToDevice,
                 gGpuComputeStream);
     }
-    if (err == cudaSuccess) {
+    if (!directInput && err == cudaSuccess) {
         err = cudaMemcpyAsync(gGenericStateRoots, gGpuInputRoots[inputSlot],
                 (size_t) rootsLen * sizeof(int), cudaMemcpyDeviceToDevice,
                 gGpuComputeStream);
     }
-    if (err == cudaSuccess) {
+    if (!directInput && err == cudaSuccess) {
         err = cudaEventRecord(gGpuInputConsumed[inputSlot],
                 gGpuComputeStream);
     }
@@ -10246,8 +10948,17 @@ static bool gpuSegmentProcessInput(JNIEnv* env, int inputSlot,
 
     const int sourceTop = fixedPrefixWords + dynamicWords;
     const int threads = 128;
+    if (gFingerprintOrderCache) {
+        // Only the incoming immutable graph is eligible. Reset before reusing
+        // offsets in the next segment, on the same stream as fingerprinting.
+        resetFingerprintOrderCache<<<fingerprintOrderCacheSlots / threads, threads,
+                0, gGpuComputeStream>>>(gGenericHeap, sourceTop);
+    }
+    const bool previouslyChecked = gGenericDepth > 0 && gSemanticPendingEnabled
+            && !gGpuCaptureEdges && gSemanticViewMode == 0
+            && gSemanticPendingPermutationCount == 1;
     gpuSegmentFillIndicesKernel<<<(stateCount + threads - 1) / threads, threads, 0,
-            gGpuComputeStream>>>(gGenericCurrent, stateCount);
+            gGpuComputeStream>>>(gGenericCurrent, stateCount, previouslyChecked);
     cudaMemsetAsync(gGpuAcceptedCount, 0, sizeof(int), gGpuComputeStream);
     cudaMemsetAsync(gGenericStateCount, 0, sizeof(int), gGpuComputeStream);
     cudaMemsetAsync(gGenericOverflow, 0, sizeof(int), gGpuComputeStream);
@@ -10419,14 +11130,27 @@ genericCheckedStageStutteringEdgesKernel<false><<<
         gpuCsrCycleInvalid(env, cudaGetErrorString(fusedTimer.error));
         return false;
     }
+    int launchCount = 0;
+    int minSources = stateCount;
+    int maxSources = 0;
+    const int tasksPerSource = gGenericNextTasks ? gGenericNextTaskCount : gGenericEnumParts;
     for (int begin = 0; begin < stateCount;) {
-        const int launchCapacity = gGenericHasCalls && gGenericBatchStates > 16384 ? 16384 : gGenericBatchStates;
+        int launchCapacity = gGenericHasCalls && gGenericBatchStates > 16384 ? 16384 : gGenericBatchStates;
+        if (gInvariantLanes > 0) launchCapacity = std::min(launchCapacity, gInvariantLanes);
+        launchCapacity = std::max(1, launchCapacity / tasksPerSource);
         const int count = stateCount - begin < launchCapacity ? stateCount - begin : launchCapacity;
+        if (fusedTimer.enabled) {
+            ++launchCount;
+            minSources = std::min(minSources, count);
+            maxSources = std::max(maxSources, count);
+            fprintf(stderr, "CHECKED_NEXT_LAUNCH source=%d sources=%d tasksPerSource=%d\n",
+                    sourceBase + begin, count, tasksPerSource);
+        }
         begin += count;
         const int sourceBegin = begin - count;
         if (gSemanticViewMode != 0) {
         if (gGenericHasCalls) {
-genericResidentStepKernel<true, true><<<(count + threads - 1) / threads, threads, 0,
+genericResidentStepKernel<true, true><<<(count * tasksPerSource + threads - 1) / threads, threads, 0,
                 gGpuComputeStream>>>(
                 gGenericResidentBranch, branchLen, gGenericResidentOp, opLen,
                 gGenericResidentExprProgram, gGenericResidentExprStarts, gGenericResidentExprLens,
@@ -10434,9 +11158,10 @@ genericResidentStepKernel<true, true><<<(count + threads - 1) / threads, threads
                 gGpuAcceptedIndices, gGpuAcceptedCount, gGenericStateCount, gGenericVisited,
                 gGenericOverflow, gGenericStatus, gGenericHeapTop, gGenericHeapWords,
                 gGenericGenerated, gGenericHashCapacity, gGenericMaxStates, gGenericVarCount,
-                sourceBegin, activeEdgeControl);
+                sourceBegin, activeEdgeControl, gGenericEnumParts,
+                gGenericNextTasks, gGenericNextTaskCount, gGenerationAdjacentSources);
 } else {
-genericResidentStepKernel<true><<<(count + threads - 1) / threads, threads, 0,
+genericResidentStepKernel<true><<<(count * tasksPerSource + threads - 1) / threads, threads, 0,
                 gGpuComputeStream>>>(
                 gGenericResidentBranch, branchLen, gGenericResidentOp, opLen,
                 gGenericResidentExprProgram, gGenericResidentExprStarts, gGenericResidentExprLens,
@@ -10444,11 +11169,12 @@ genericResidentStepKernel<true><<<(count + threads - 1) / threads, threads, 0,
                 gGpuAcceptedIndices, gGpuAcceptedCount, gGenericStateCount, gGenericVisited,
                 gGenericOverflow, gGenericStatus, gGenericHeapTop, gGenericHeapWords,
                 gGenericGenerated, gGenericHashCapacity, gGenericMaxStates, gGenericVarCount,
-                sourceBegin, activeEdgeControl);
+                sourceBegin, activeEdgeControl, gGenericEnumParts,
+                gGenericNextTasks, gGenericNextTaskCount, gGenerationAdjacentSources);
 }
         } else {
         if (gGenericHasCalls) {
-genericResidentStepKernel<false, true><<<(count + threads - 1) / threads, threads, 0,
+genericResidentStepKernel<false, true><<<(count * tasksPerSource + threads - 1) / threads, threads, 0,
                 gGpuComputeStream>>>(
                 gGenericResidentBranch, branchLen, gGenericResidentOp, opLen,
                 gGenericResidentExprProgram, gGenericResidentExprStarts, gGenericResidentExprLens,
@@ -10456,9 +11182,10 @@ genericResidentStepKernel<false, true><<<(count + threads - 1) / threads, thread
                 gGpuAcceptedIndices, gGpuAcceptedCount, gGenericStateCount, gGenericVisited,
                 gGenericOverflow, gGenericStatus, gGenericHeapTop, gGenericHeapWords,
                 gGenericGenerated, gGenericHashCapacity, gGenericMaxStates, gGenericVarCount,
-                sourceBegin, activeEdgeControl);
+                sourceBegin, activeEdgeControl, gGenericEnumParts,
+                gGenericNextTasks, gGenericNextTaskCount, gGenerationAdjacentSources);
 } else {
-genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
+genericResidentStepKernel<false><<<(count * tasksPerSource + threads - 1) / threads, threads, 0,
                 gGpuComputeStream>>>(
                 gGenericResidentBranch, branchLen, gGenericResidentOp, opLen,
                 gGenericResidentExprProgram, gGenericResidentExprStarts, gGenericResidentExprLens,
@@ -10466,7 +11193,8 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
                 gGpuAcceptedIndices, gGpuAcceptedCount, gGenericStateCount, gGenericVisited,
                 gGenericOverflow, gGenericStatus, gGenericHeapTop, gGenericHeapWords,
                 gGenericGenerated, gGenericHashCapacity, gGenericMaxStates, gGenericVarCount,
-                sourceBegin, activeEdgeControl);
+                sourceBegin, activeEdgeControl, gGenericEnumParts,
+                gGenericNextTasks, gGenericNextTaskCount, gGenerationAdjacentSources);
 }
         }
     }
@@ -10525,14 +11253,14 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
         err = cudaEventElapsedTime(&milliseconds, fusedTimer.begin, fusedTimer.end);
         if (err == cudaSuccess) printf("NORMALIZED_FUSED_EVENT mode=%d source_base=%d sources=%d ms=%.6f\n",
                 gSemanticIdentityMode, sourceBase, stateCount, (double)milliseconds);
+        if (err == cudaSuccess) fprintf(stderr, "CHECKED_NEXT_SEGMENT sources=%d launches=%d min=%d max=%d\n",
+                stateCount, launchCount, minSources, maxSources);
     }
     int status = err == cudaSuccess ? gGpuPinnedControl[0][0] : 1000 + (int) err;
     const int overflow = err == cudaSuccess ? gGpuPinnedControl[0][1] : 1;
     const int acceptedCount = err == cudaSuccess ? gGpuPinnedControl[0][2] : -1;
     const int generatedTop = err == cudaSuccess ? gGpuPinnedControl[0][3] : sourceTop;
     int edgeCount = err == cudaSuccess ? gGpuPinnedControl[0][4] : -1;
-    const int propertyViolation = err == cudaSuccess
-            ? gGpuPinnedControl[0][5] : -1;
     const int failureSource = err == cudaSuccess
             ? gGpuPinnedControl[0][6] : -1;
     if (generatedTop > gGenericPeakHeapWords) gGenericPeakHeapWords = generatedTop;
@@ -10543,14 +11271,23 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
         if (status == GPU_TLA_SUCC_STATUS_OK) status = GPU_TLA_SUCC_STATUS_CAPACITY_EXCEEDED;
         cudaMemcpy(gGenericStatus, &status, sizeof(int), cudaMemcpyHostToDevice);
         char message[384];
-        if (status == GPU_TLA_SUCC_STATUS_ACTION_PROPERTY_VIOLATED) {
-            snprintf(message, sizeof(message),
-                    "checked GPU action property %d is violated at source ordinal %d",
-                    propertyViolation, sourceBase + failureSource);
-        } else if (status == GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED) {
-            snprintf(message, sizeof(message),
-                    "checked GPU invariant %d is violated by a successor of source ordinal %d",
-                    propertyViolation, sourceBase + failureSource);
+        if (status == GPU_TLA_SUCC_STATUS_ACTION_PROPERTY_VIOLATED
+                || status == GPU_TLA_SUCC_STATUS_INVARIANT_VIOLATED) {
+            CheckedPropertyWitness witness;
+            if (cudaMemcpyFromSymbol(&witness, dCheckedPropertyWitness, sizeof(witness)) == cudaSuccess) {
+                snprintf(message, sizeof(message), status == GPU_TLA_SUCC_STATUS_ACTION_PROPERTY_VIOLATED
+                        ? "checked GPU action property %d is violated at source ordinal %d"
+                        : "checked GPU invariant %d is violated by a successor of source ordinal %d",
+                        witness.property, sourceBase + witness.source);
+                try {
+                    if (!gpuSegmentReportWitness(witness, stateCount, std::min(generatedTop, gGenericHeapWords)))
+                        fprintf(stderr, "GPU_WITNESS incomplete (device read failed)\n");
+                } catch (const std::bad_alloc&) {
+                    fprintf(stderr, "GPU_WITNESS incomplete (host allocation failed)\n");
+                }
+            } else {
+                snprintf(message, sizeof(message), "checked GPU property violation (status=%d, witness unavailable)", status);
+            }
         } else if (status == GPU_TLA_SUCC_STATUS_DEADLOCK) {
             snprintf(message, sizeof(message),
                     "checked GPU deadlock detected at source ordinal %d",
@@ -10565,6 +11302,63 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
         if (errorClass != NULL) env->ThrowNew(errorClass, message);
         return false;
     }
+#ifdef TLC_INVARIANT_DIAGNOSTICS
+    unsigned long long fpCandidates = 0, fpHits = 0, propertyCandidates = 0;
+    unsigned long long propertyGroups = 0, propertyCooperative = 0, planned = 0;
+    if (cudaMemcpyFromSymbol(&fpCandidates, fingerprintOrderCandidates, sizeof(fpCandidates)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&fpHits, fingerprintOrderHits, sizeof(fpHits)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&propertyCandidates, projectedCandidates, sizeof(propertyCandidates)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&propertyGroups, projectedWaves, sizeof(propertyGroups)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&propertyCooperative, cooperativeWaves, sizeof(propertyCooperative)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&planned, plannedNextCandidates, sizeof(planned)) == cudaSuccess) {
+        fprintf(stderr, "GENERAL_GPU_COVERAGE fingerprintLookups=%llu fingerprintHits=%llu "
+                "invariantCandidates=%llu invariantGroups=%llu cooperativeGroups=%llu nextCandidates=%llu\n",
+                fpCandidates, fpHits, propertyCandidates, propertyGroups, propertyCooperative, planned);
+    }
+    unsigned long long invocations[diagnosticOrdinals], candidates = 0, leaders = 0;
+    if (cudaMemcpyFromSymbol(invocations, invariantInvocations, sizeof(invocations)) == cudaSuccess) {
+        for (int i = 0; i < diagnosticOrdinals; ++i) {
+            if (invocations[i]) fprintf(stderr, "INV_CALL property=%d count=%llu\n", i, invocations[i]);
+        }
+        if (cudaMemcpyFromSymbol(&candidates, checkedCandidateLanes, sizeof(candidates)) == cudaSuccess &&
+                cudaMemcpyFromSymbol(&leaders, checkedLeaders, sizeof(leaders)) == cudaSuccess)
+            fprintf(stderr, "INV_GROUP candidates=%llu leaders=%llu\n", candidates, leaders);
+    }
+    unsigned long long reuseChecks = 0, reused = 0;
+    if (cudaMemcpyFromSymbol(&reuseChecks, invariantReuseChecks, sizeof(reuseChecks)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&reused, invariantReused, sizeof(reused)) == cudaSuccess)
+        fprintf(stderr, "INV_REUSE eligible=%llu reused=%llu\n", reuseChecks, reused);
+    unsigned long long lanes = 0, elements = 0;
+    if (cudaMemcpyFromSymbol(&lanes, powersetLanes, sizeof(lanes)) == cudaSuccess
+            && cudaMemcpyFromSymbol(&elements, powersetElements, sizeof(elements)) == cudaSuccess)
+        fprintf(stderr, "INV_POWERSET_WARP lanes=%llu elements=%llu\n", lanes, elements);
+    InvariantMemoMetric memo[diagnosticOrdinals][invariantMemoSlots];
+    if (cudaMemcpyFromSymbol(memo, invariantMemoMetrics, sizeof(memo)) == cudaSuccess) {
+        for (int i = 0; i < diagnosticOrdinals; ++i) for (int id = 0; id < invariantMemoSlots; ++id) {
+            const auto& m = memo[i][id];
+            if (m.attempts) fprintf(stderr, "INV_MEMO property=%d slot=%d attempts=%llu localHits=%llu "
+                    "sourceHits=%llu instructions=%llu elements=%llu constructors=%llu words=%llu\n",
+                    i, id, m.attempts, m.localHits, m.sourceHits, m.instructions, m.elements,
+                    m.constructors, m.words);
+        }
+    }
+    InvariantMetric metrics[diagnosticOrdinals][diagnosticOpcodes];
+    if (cudaMemcpyFromSymbol(metrics, invariantMetrics, sizeof(metrics)) == cudaSuccess) {
+        for (int i = 0; i < diagnosticOrdinals; ++i) for (int op = 0; op < diagnosticOpcodes; ++op) {
+            const auto& m = metrics[i][op];
+            if (m.calls) fprintf(stderr, "INV_IR property=%d op=%d calls=%llu words=%llu high=%llu\n",
+                    i, op, m.calls, m.words, m.high);
+        }
+    }
+#endif
+#ifdef TLC_VISITED_DIAGNOSTICS
+    VisitedProbeCounters visitedCounters;
+    if (cudaMemcpyFromSymbol(&visitedCounters, dVisitedProbeCounters, sizeof(visitedCounters)) == cudaSuccess) {
+        fprintf(stderr, "VISITED_PROBE earlyHits=%llu probes=%llu cas=%llu resumed=%llu resumedPastSlot=%llu\n",
+                visitedCounters.earlyHits, visitedCounters.probes, visitedCounters.cas,
+                visitedCounters.resumed, visitedCounters.resumedPastSlot);
+    }
+#endif
     gGpuSegmentedDistinctCount += (unsigned long long) acceptedCount;
 
     if (gGpuCompactEdges && edgeCount > 0 && !gSemanticPendingEnabled) {
@@ -10617,6 +11411,7 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
         }
     }
 
+    int compactionRetries = 0;
     int acceptedFirst = 0;
     while (acceptedFirst < acceptedCount) {
         const int slot = *sequence & 1;
@@ -10688,6 +11483,7 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
                         "one accepted state exceeds GPU-segmented output heap or sharing capacity");
                 return false;
             }
+            ++compactionRetries;
             candidate = (candidate + 1) / 2;
         }
 
@@ -10724,6 +11520,16 @@ genericResidentStepKernel<false><<<(count + threads - 1) / threads, threads, 0,
         acceptedFirst += candidate;
         (*sequence)++;
     }
+    if (gSizeGenerationByCapacity && stateCount >= 128) {
+        // Successful descriptors supply historical rates. Actual limits still fail-stop.
+        const long long used = std::max(0, generatedTop - sourceTop);
+        const int words = (int)((used + stateCount - 1) / stateCount);
+        const int accepts = (int)(((long long)acceptedCount + stateCount - 1) / stateCount);
+        gPeakWordsPerSource = std::max(gPeakWordsPerSource, std::max(1, words));
+        gPeakAcceptedPerSource = std::max(gPeakAcceptedPerSource, accepts);
+    }
+    if (fusedTimer.enabled) fprintf(stderr, "CHECKED_COMPACTION retries=%d peakWords=%d\n",
+            compactionRetries, generatedTop);
     return true;
 }
 
@@ -10800,6 +11606,9 @@ JNIEXPORT jobjectArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFronti
     int sequence = 0;
     int sourceBase = 0;
     bool ok = true;
+    const bool directInput = gSemanticPendingEnabled && !gGpuCaptureEdges
+            && gSemanticViewMode == 0 && gSemanticPendingPermutationCount == 1
+            && checkedOptionEnabled("TLC_GPU_CHECKED_DIRECT_INPUT");
     int maxInputHeapWords = 0;
     int maxInputRootWords = 0;
     for (int descriptor = 0; descriptor < descriptorsLen; descriptor += 4) {
@@ -10822,11 +11631,11 @@ JNIEXPORT jobjectArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFronti
         if (heapLength > maxInputHeapWords) maxInputHeapWords = heapLength;
         if (rootsLength > maxInputRootWords) maxInputRootWords = rootsLength;
     }
-    if (ok) {
+    if (ok && !directInput) {
         ok = gpuSegmentEnsureInputBuffers(env, maxInputHeapWords,
                 maxInputRootWords);
     }
-    if (ok) {
+    if (ok && !directInput) {
         const int heapOffset = hostDescriptors[0];
         const int heapLength = hostDescriptors[1];
         const int rootsOffset = hostDescriptors[2];
@@ -10843,7 +11652,37 @@ JNIEXPORT jobjectArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFronti
         const int descriptorIndex = descriptor / 4;
         const int inputSlot = descriptorIndex & 1;
         const int nextDescriptor = descriptor + 4;
-        if (nextDescriptor < descriptorsLen) {
+        if (directInput) {
+            const auto started = std::chrono::steady_clock::now();
+            cudaError_t upload = cudaSuccess;
+            if (heapLength > 0) {
+                upload = cudaMemcpyAsync(gGenericHeap + fixedPrefixWords,
+                        hostDynamic + hostDescriptors[descriptor],
+                        (size_t) heapLength * sizeof(long long), cudaMemcpyHostToDevice,
+                        gGpuComputeStream);
+                gTransferH2DBytes += (size_t) heapLength * sizeof(long long);
+                gTransferH2DCalls++;
+            }
+            if (upload == cudaSuccess) {
+                upload = cudaMemcpyAsync(gGenericStateRoots,
+                        hostRoots + hostDescriptors[descriptor + 2],
+                        (size_t) rootsLength * sizeof(int), cudaMemcpyHostToDevice,
+                        gGpuComputeStream);
+                gTransferH2DBytes += (size_t) rootsLength * sizeof(int);
+                gTransferH2DCalls++;
+            }
+            // Keep JNI input alive until even a partially submitted upload has completed.
+            const cudaError_t waited = cudaStreamSynchronize(gGpuComputeStream);
+            const auto elapsed = genericElapsedNanos(started);
+            gTransferH2DWaitNanos += elapsed;
+            if (checkedOptionEnabled("TLC_GPU_NORMALIZED64_EVENTS"))
+                fprintf(stderr, "CHECKED_DIRECT_INPUT wallNanos=%llu\n", (unsigned long long) elapsed);
+            if (gpuCsrCycleError(env, upload == cudaSuccess ? waited : upload,
+                    "checked GPU direct input upload")) {
+                ok = false;
+                break;
+            }
+        } else if (nextDescriptor < descriptorsLen) {
             const int nextHeapOffset = hostDescriptors[nextDescriptor];
             const int nextHeapLength = hostDescriptors[nextDescriptor + 1];
             const int nextRootsOffset = hostDescriptors[nextDescriptor + 2];
@@ -10859,7 +11698,7 @@ JNIEXPORT jobjectArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFronti
                 fixedPrefixWords,
                 branchLen, opLen, exprProgramLen, pending, batches, currentBatch,
                 edgeBatches, currentEdgeBatch, pendingEdges, sourceBase,
-                &sequence, csrConsumer, csrAcceptMethod);
+                &sequence, csrConsumer, csrAcceptMethod, directInput);
         sourceBase += stateCount;
     }
     while (ok && (pending[0].active || pending[1].active)) {
@@ -11410,13 +12249,14 @@ JNIEXPORT jint JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierDrain(
     int* nextPtrArg = gGenericNext;
     int sourceOrdinalBaseArg = 0;
     GpuCheckedEdgeControl* edgeControlArg = NULL;
+    int graphPartitions = 1;
     void* kernelArgs[] = {
             &dBranch, (void*) &branchLen, &dOp, (void*) &opLen, &dExprProgram,
             &dExprStarts, &dExprLens, &gGenericHeap, &gGenericStateRoots, &gGenericStateRoots,
             &currentPtrArg, &currentSizeArg, &nextPtrArg, &gGenericNextSize,
             &gGenericStateCount, &gGenericVisited, &gGenericOverflow, &gGenericStatus, &gGenericHeapTop, &gGenericHeapWords,
             &gGenericGenerated, &gGenericHashCapacity, &gGenericMaxStates, &gGenericVarCount,
-            &sourceOrdinalBaseArg, &edgeControlArg };
+            &sourceOrdinalBaseArg, &edgeControlArg, &graphPartitions };
 
     cudaStream_t graphStream = NULL;
     cudaGraph_t graph = NULL;
@@ -11534,6 +12374,38 @@ genericResidentStepKernel<false><<<blocks, threads>>>(dBranch, branchLen, dOp, o
     }
 
     return (jint) gGenericHostCurrentSize;
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_configureGeneration(
+        JNIEnv*, jclass, jint layout, jboolean sizeByCapacity) {
+    gGenerationLayout = layout;
+    gSizeGenerationByCapacity = sizeByCapacity == JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_enableResumableVisitedProbe(
+        JNIEnv* env, jclass) {
+    if (!gGenericGpuSegmented || !gSemanticPendingEnabled || gSemanticIdentityMode != 1
+            || gSemanticPendingPermutationCount != 1 || gSemanticViewMode != 0) {
+        gpuCsrCycleInvalid(env, "resumable visited probe requires legacy64 GPU-segmented identity");
+        return;
+    }
+    const bool enabled = true;
+    gpuCsrCycleError(env, cudaMemcpyToSymbol(dResumableVisitedProbe, &enabled, sizeof(enabled)),
+            "resumable visited probe setup");
+}
+
+extern "C"
+JNIEXPORT jint JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_generationSourceLimit(
+        JNIEnv*, jclass, jint prefixWords, jint inputWords) {
+    // Keep half of both fixed pools available for changes in fan-out and value size.
+    const long long headroom = std::max(0LL, (long long) gGenericHeapWords - prefixWords - inputWords);
+    int limit = gGpuSourceCapacity;
+    if (!gPeakWordsPerSource) limit = std::min(limit, 1024);
+    limit = std::min(limit, (int)(headroom / 2 / std::max(1, gPeakWordsPerSource)));
+    limit = std::min(limit, gGenericMaxStates / 2 / std::max(1, gPeakAcceptedPerSource));
+    return std::max(1, limit);
 }
 
 extern "C"
@@ -11913,10 +12785,10 @@ JNIEXPORT jintArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticValidati
     env->GetLongArrayRegion(fingerprintArray, 0, count, fingerprints.data());
     env->GetLongArrayRegion(digestArray, 0, count, digests.data());
     if (env->ExceptionCheck()) return NULL;
-    if (gSemanticIdentityMode == 2) {
+    if (gSemanticIdentityMode == 2 || gLegacy64KeyOnly) {
         for (int i = 0; i < count; i++) {
             if (digests[i] != 0) {
-                gpuCsrCycleInvalid(env, "normalized64 visited requires zero digest input");
+                gpuCsrCycleInvalid(env, "single-key visited requires zero digest input");
                 return NULL;
             }
         }

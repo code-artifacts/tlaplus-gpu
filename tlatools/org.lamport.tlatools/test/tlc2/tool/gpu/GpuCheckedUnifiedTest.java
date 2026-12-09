@@ -104,10 +104,16 @@ public class GpuCheckedUnifiedTest {
         }
     }
 
-    @Test public void compatibilityHostSelectionIsExplicit() {
-        System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, "host");
-        assertFalse(GpuCheckedExecutionPlan.isUnifiedRequested());
-        assertFalse(GpuCheckedExecutionPlan.isGpuSemanticBackendRequested());
+    @Test public void removedBackendsAreRejectedBeforeExecution() {
+        for (String value : new String[] { "host", "gpu" }) {
+            System.setProperty(GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, value);
+            try {
+                GpuCheckedExecutionPlan.isUnifiedRequested();
+                fail("expected rejection for " + value);
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains(value));
+            }
+        }
     }
 
     @Test public void uncompiledLiveStateLabelsKeepCanonicalIdentityAndMoveAllLabelsToCpu() throws Exception {
@@ -175,7 +181,6 @@ public class GpuCheckedUnifiedTest {
                 source = next;
             }
             GpuCheckedSemanticRuntime.beginInitialization();
-            GpuCheckedSemanticRuntime.configureUnified(true);
             GpuCheckedSemanticRuntime.activate();
             System.setProperty("tlc.gpu.checked.live.scc", "cpu");
             assertEquals(EC.TLC_TEMPORAL_PROPERTY_VIOLATED, live.finalCheck(tool));

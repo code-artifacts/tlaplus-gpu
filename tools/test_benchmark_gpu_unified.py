@@ -42,7 +42,7 @@ class BenchmarkTest(unittest.TestCase):
             self.assertTrue(argv[-1].endswith("MCKVsnap.tla"))
             self.assertFalse(any("validation.dump" in part for part in argv))
         self.assertEqual(commands[0][commands[0].index("-jar") + 1],
-                         commands[1][commands[1].index("-jar") + 1])
+                         commands[-1][commands[-1].index("-jar") + 1])
         self.assertNotEqual(commands[1][commands[1].index("-jar") + 1],
                             commands[-1][commands[-1].index("-jar") + 1])
         resources = lambda argv: {part for part in argv if part.startswith("-Dtlc.gpu.generic.")

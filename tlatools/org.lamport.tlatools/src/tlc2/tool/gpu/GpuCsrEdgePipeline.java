@@ -33,7 +33,6 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
             throw new IllegalArgumentException(
                     "GPU CSR pipeline requires compact liveness metadata");
         }
-        final boolean semanticLibrary = GpuCheckedNativeBackend.usesSemanticLibrary();
         final int failPacket = Boolean.getBoolean("tlc.gpu.checked.test.hooks")
                 ? Integer.getInteger("tlc.gpu.checked.test.csr.fail.packet", -1) : -1;
         this.packetConsumer = new PacketConsumer() {
@@ -43,8 +42,8 @@ final class GpuCsrEdgePipeline implements AutoCloseable {
                 sidecar.addCsrEdges(packet, currentDepth);
             }
         };
-        this.packetReleaser = packet -> GpuCheckedNativeBackend.releaseCsrBuffer(
-                semanticLibrary, (int) packet.getLong(2 * Long.BYTES));
+        this.packetReleaser = packet -> GPUCheckedKernel.genericFrontierReleaseCsrBuffer(
+                (int) packet.getLong(2 * Long.BYTES));
         this.beforeAdmission = () -> { };
         this.queue = new ArrayBlockingQueue<Item>(Math.max(2,
                 Integer.getInteger("tlc.gpu.checked.csr.ring.slots", 2)));

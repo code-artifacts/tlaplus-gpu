@@ -91,7 +91,7 @@ public class GpuCheckedKVsnapTest extends AbstractGpuCheckedSimpleModelTest {
     }
 
     @Test
-    public void gpuSemanticBackendIsOptInAndCapturesTheSixTxPermutations()
+    public void unifiedBackendCapturesTheSixTxPermutations()
             throws Exception {
         final String previousProfile = System.getProperty(
                 GpuCheckedExecutionPlan.PROFILE_PROPERTY);
@@ -124,23 +124,14 @@ public class GpuCheckedKVsnapTest extends AbstractGpuCheckedSimpleModelTest {
             final GpuCheckedExecutionPlan plan = GpuCheckedExecutionPlan.select(
                     tool, initialStates.size(), false, true);
 
-            System.setProperty(
-                    GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, "host");
-            final GpuCheckedSemanticDescriptor host =
-                    GpuCheckedSemanticDescriptor.select(tool, plan, ir,
-                            encoded, liveCheck);
-            assertFalse(host.requested());
-            assertFalse(host.enabled());
-
-            System.setProperty(
-                    GpuCheckedExecutionPlan.SEMANTIC_BACKEND_PROPERTY, "gpu");
             final GpuCheckedSemanticDescriptor gpu =
                     GpuCheckedSemanticDescriptor.select(tool, plan, ir,
                             encoded, liveCheck);
             assertTrue(gpu.fallbackReason(), gpu.enabled());
             assertEquals(6, gpu.permutationCount());
             assertArrayEquals(new int[] { 0 }, gpu.invariantOrdinals());
-            assertEquals(1, gpu.snapshotInvariantOrdinal());
+            assertEquals(-1, gpu.snapshotInvariantOrdinal());
+            assertArrayEquals(new int[] { 1 }, gpu.hostInvariantOrdinals());
 
             final int modelsCount = gpu.modelCount();
             final int[] map = gpu.permutationMap();

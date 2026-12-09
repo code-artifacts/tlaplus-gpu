@@ -137,7 +137,7 @@ public final class GpuModelWorkloadProbe {
                     System.out.println("WORKLOAD_NATIVE_CLEANUP_COMPLETE");
                 }
                 if(live!=null)live.close();
-                if(gpu) { GpuCheckedSemanticRuntime.reset(); GpuCheckedNativeBackend.select(false); }
+                if(gpu) GpuCheckedSemanticRuntime.reset();
             } catch(Exception|Error cleanup) { if(primary!=null)primary.addSuppressed(cleanup);else throw cleanup; }
         }
     }
