@@ -3,7 +3,7 @@ package tlc2.tool.gpu;
 /** JNI surface for GPU semantics; symbols and kernels retain their existing implementation. */
 final class GPUCheckedKernel {
     static native int semanticVisitedLayoutVersion();
-    /** Version 1: layout 1 = key/digest/ID, layout 2 = normalized64 key/ID. */
+    /** Version 1: layout 1 = key/digest/ID, layout 2 = key/ID. */
     static native void semanticIdentityPrepare(int version, int mode, int layout);
     static native void semanticTraversalPrepare(int wordsPerLane, boolean trace);
     /** Mode, lane slots, words per lane, allocated bytes, cursor hits, presort hits. */

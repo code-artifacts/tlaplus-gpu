@@ -1070,15 +1070,18 @@ public final class GpuCheckedTlaIRCompiler implements ToolGlobals {
     }
 
     private void compileSubset(final SemanticNode left, final SemanticNode right) {
-        final int elementSlot = locals.slot(new Object());
         compileExpr(left);
-        final int begin = builder.emitJump(GpuCheckedTlaIR.OP_FORALL_BEGIN);
-        final int bodyStart = builder.currentOffset();
-        compileMembershipAgainstLocal(elementSlot, right);
-        final int next = builder.emitJump(GpuCheckedTlaIR.OP_FORALL_NEXT);
-        final int end = builder.currentOffset();
-        builder.patchOperand(begin, packLoop(elementSlot, end));
-        builder.patchOperand(next, bodyStart);
+        final int elementSlot = locals.acquireTemporary();
+        try {
+            final int begin = builder.emitJump(GpuCheckedTlaIR.OP_FORALL_BEGIN);
+            final int bodyStart = builder.currentOffset();
+            compileMembershipAgainstLocal(elementSlot, right);
+            final int next = builder.emitJump(GpuCheckedTlaIR.OP_FORALL_NEXT);
+            builder.patchOperand(begin, packLoop(elementSlot, builder.currentOffset()));
+            builder.patchOperand(next, bodyStart);
+        } finally {
+            locals.releaseTemporary();
+        }
     }
 
     private SemanticNode invariantPowersetBase(final SemanticNode set) {

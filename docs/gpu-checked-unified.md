@@ -89,9 +89,9 @@ that lead to one visited state; this is not a second CPU pass.
 ### Reuse of successor invariant results
 
 Set `-Dtlc.gpu.checked.visited.resume=true` with `checked-auto`, `unified`,
-`gpu-segmented` and `legacy64` for models without `VIEW` or `SYMMETRY`.
-The default is `false`. The option uses the existing legacy64 assumption
-that matching fingerprints represent the same state.
+`gpu-segmented` and either `legacy64` or `new-legacy64` for models without `VIEW`
+or `SYMMETRY`. The default is `false`. Both identities treat a matching
+fingerprint as the same state.
 
 A published state ID certifies that the GPU invariants passed. A candidate
 that finds an empty slot records its probe position and checks its GPU
@@ -103,6 +103,29 @@ receives its configured action and liveness checks.
 For a separate diagnostic build, define `TLC_VISITED_DIAGNOSTICS` and
 `TLC_INVARIANT_DIAGNOSTICS` to collect cumulative `VISITED_PROBE` and
 `INV_CALL` counts. Use a regular build for elapsed-time comparisons.
+
+### New legacy64 identity
+
+Select `-Dtlc.gpu.checked.identity=new-legacy64` with `checked-auto`,
+`unified` and `gpu-segmented` on models without `VIEW` or `SYMMETRY`.
+This mode uses native identity number 4 and stores one 64-bit key and a stable
+ID per visited slot. The retired standalone FP64 option and native identity
+number 3 are rejected. TLC's CPU fingerprint and the `fp64-digest` mode remain
+available.
+
+It folds tuple elements and state variables in order with `mix64(hash + word)`.
+Interval-domain functions fold their lower and upper bounds followed by their
+values in index order. Explicit-domain functions and records mix each key
+and value in two steps. They then use the same two commutative sums as sets.
+The previous representation-dependent identity rules still apply. Different
+states can share the resulting fingerprint.
+
+`tools/run_new_legacy64_validation.sh` checks the independent host oracle,
+device identity, state IDs and decoded counterexamples. On an L20,
+`tools/run_new_legacy64_benchmark.sh` compares both legacy identities on
+TwoPhase P11 and MCPaxos using the same JAR and CUDA library.
+
+### Layer commit and liveness
 
 For CPU liveness labels, native liveness expression evaluation is disabled
 entirely. No partial GPU label mask is combined with a second CPU evaluation.

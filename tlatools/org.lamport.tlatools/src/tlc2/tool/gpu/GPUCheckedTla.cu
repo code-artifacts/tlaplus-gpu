@@ -926,6 +926,15 @@ static bool gSemanticPendingEnabled = false;
 // ordinary full-state identities. Constants use the existing fixed IR prefix.
 static int gSemanticViewMode = 0;
 static int gSemanticIdentityMode = 0;
+static constexpr int GPU_IDENTITY_NEW_LEGACY64 = 4;
+
+static bool semanticIdentitySupported(int mode) {
+    return (mode >= 0 && mode <= 2) || mode == GPU_IDENTITY_NEW_LEGACY64;
+}
+
+__host__ __device__ static bool semanticIdentitySingleKey(int mode) {
+    return mode == 2 || mode == GPU_IDENTITY_NEW_LEGACY64;
+}
 static bool gSemanticIdentityConfigured = false;
 static bool gSemanticIdentityStarted = false;
 static int gSemanticPendingIdentityMode = 0;
@@ -1597,6 +1606,75 @@ __device__ __forceinline__ unsigned long long gpuTlaFingerprintDispatch(
         const GpuTlaValueRef v) {
     unsigned long long fp = 0ULL;
     return gpuTlaShallowFingerprint(v, &fp) ? fp : gpuTlaFingerprint(v);
+}
+
+// The value headers still distinguish storage representations, as in legacy64.
+__device__ __forceinline__ unsigned long long newLegacyAppend(unsigned long long hash,
+        unsigned long long word) {
+    return gpuTlaMix64(hash + word);
+}
+
+__device__ __noinline__ unsigned long long gpuTlaNewLegacyValueFingerprint(const GpuTlaValueRef value);
+
+__device__ __forceinline__ unsigned long long newLegacyChildFingerprint(const GpuTlaValueRef value) {
+    unsigned long long hash;
+    return gpuTlaLeafFingerprint(value, &hash) ? hash : gpuTlaNewLegacyValueFingerprint(value);
+}
+
+__device__ __noinline__ unsigned long long gpuTlaNewLegacyValueFingerprint(const GpuTlaValueRef value) {
+    const auto header = gpuTlaHeader(value);
+    const int tag = gpuTlaTag(header);
+    const int arity = gpuTlaArity(header);
+    const auto seed = gpuTlaMix64(gpuTlaTagSalt(tag) ^ (unsigned long long)header);
+    if (tag == GPU_TLA_TAG_TUPLE) {
+        auto hash = seed;
+        for (int i = 0; i < arity; ++i) {
+            hash = newLegacyAppend(hash, newLegacyChildFingerprint(gpuTlaChild(value, i)));
+        }
+        return hash;
+    }
+    const bool function = tag == GPU_TLA_TAG_FCN_RCD;
+    if (function && gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_INTERVAL) {
+        // Bounds and values are distinct words in this representation.
+        auto hash = newLegacyAppend(newLegacyAppend(seed, gpuTlaPayload(value, 0)),
+                gpuTlaPayload(value, 1));
+        for (int i = 0; i < arity; ++i) {
+            const GpuTlaValueRef element{value.heap, (int)gpuTlaPayload(value, i + 2)};
+            hash = newLegacyAppend(hash, newLegacyChildFingerprint(element));
+        }
+        return hash;
+    }
+    const bool set = tag == GPU_TLA_TAG_SET_ENUM;
+    const bool record = tag == GPU_TLA_TAG_RECORD;
+    if (!set && !record && !(function && gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_EXPLICIT)) return seed;
+
+    unsigned long long sum1 = 0, sum2 = 0;
+    for (int i = 0; i < arity; ++i) {
+        unsigned long long item;
+        if (set) {
+            item = newLegacyChildFingerprint(gpuTlaChild(value, i));
+        } else {
+            const auto first = gpuTlaPayload(value, i);
+            const auto key = record ? (unsigned long long)first
+                    : newLegacyChildFingerprint({value.heap, (int)first});
+            const GpuTlaValueRef element{value.heap, (int)gpuTlaPayload(value, arity + i)};
+            item = newLegacyAppend(newLegacyAppend(0x243f6a8885a308d3ULL, key),
+                    newLegacyChildFingerprint(element));
+        }
+        sum1 += newLegacyAppend(0x13198a2e03707344ULL, item);
+        sum2 += newLegacyAppend(0xa4093822299f31d0ULL, item);
+    }
+    return newLegacyAppend(newLegacyAppend(seed, sum1), sum2);
+}
+
+template<typename Root>
+__device__ unsigned long long gpuTlaNewLegacyStateFingerprint(const long long* heap,
+        const Root* roots, int varCount) {
+    unsigned long long hash = 0x6a09e667f3bcc909ULL ^ (unsigned long long)varCount;
+    for (int i = 0; i < varCount; ++i) {
+        hash = newLegacyAppend(hash, newLegacyChildFingerprint({heap, (int)roots[i]}));
+    }
+    return hash;
 }
 
 // A semantic reference can denote a heap value or one of the virtual values
@@ -2407,8 +2485,9 @@ __device__ bool fingerprintSingle(const GpuSemanticRef&, unsigned long long,
         unsigned long long*, bool = false);
 __device__ bool fingerprintPair(const GpuSemanticRef&, GpuSemanticFingerprintPair*);
 
+template<typename Root>
 __device__ bool semanticCanonicalFingerprint(const long long* heap,
-        const long long* roots, int varCount, unsigned long long* result,
+        const Root* roots, int varCount, unsigned long long* result,
         unsigned long long* digest = NULL) {
     if (!dSemanticEnabled || dSemanticPermutationCount <= 0
             || varCount <= 0 || varCount > 128) return false;
@@ -2449,10 +2528,7 @@ __device__ bool semanticCanonicalFingerprint(const long long* heap,
 __device__ bool semanticCanonicalFingerprint32(const long long* heap,
         const int* roots, int varCount, unsigned long long* result,
         unsigned long long* digest = NULL) {
-    long long expanded[128];
-    if (varCount <= 0 || varCount > 128) return false;
-    for (int i = 0; i < varCount; i++) expanded[i] = roots[i];
-    return semanticCanonicalFingerprint(heap, expanded, varCount, result, digest);
+    return semanticCanonicalFingerprint(heap, roots, varCount, result, digest);
 }
 
 
@@ -2837,6 +2913,21 @@ __device__ bool gpuTlaDomain(long long* heap, int* heapTop, int heapWords,
     const int arity = gpuTlaArity(h);
     if (tag == GPU_TLA_TAG_TUPLE) {
         return gpuTlaAllocInterval(heap, heapTop, heapWords, 1, arity, out);
+    }
+    if (tag == GPU_TLA_TAG_RECORD) {
+        const int setWords = 1 + arity;
+        int offset;
+        if (!gpuTlaAllocWords(heap, heapTop, heapWords, setWords + 2 * arity, &offset)) return false;
+        heap[offset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, arity, 0U);
+        for (int i = 0; i < arity; ++i) {
+            const int field = offset + setWords + 2 * i;
+            const auto id = gpuTlaPayload(value, i);
+            heap[offset + 1 + i] = field;
+            heap[field] = gpuTlaMakeHeader(GPU_TLA_TAG_STRING, 0, (unsigned int)id);
+            heap[field + 1] = id;
+        }
+        *out = {heap, offset};
+        return true;
     }
     if (tag == GPU_TLA_TAG_FCN_RCD) {
         if (gpuTlaAux(h) == GPU_TLA_FCN_DOMAIN_INTERVAL) {
@@ -4782,9 +4873,9 @@ static bool semanticVisitedLayoutBytes(int capacity, int shift, int mode,
         SemanticVisitedLayout* out) {
     *out = {};
     if (capacity <= 0 || (capacity & (capacity - 1)) != 0
-            || shift < 12 || shift > 24 || mode < 0 || mode > 2) return false;
+            || shift < 12 || shift > 24 || !semanticIdentitySupported(mode)) return false;
     const size_t pageSize = (size_t) 1U << shift;
-    const bool hasDigest = mode != 2 && !(mode == 1 && gLegacy64KeyOnly);
+    const bool hasDigest = !semanticIdentitySingleKey(mode) && !(mode == 1 && gLegacy64KeyOnly);
     out->pages = ((size_t) capacity - 1U) / pageSize + 1U;
     if (!semanticAddSize(&out->keyBytes, capacity, sizeof(unsigned long long))
             || !semanticAddSize(&out->digestBytes, hasDigest ? capacity : 0,
@@ -5733,9 +5824,9 @@ __device__ int semanticFindOrInsertFingerprintLayout(long fp, unsigned long long
     return result;
 }
 
-// The legacy64 digest is always zero. The slot ID publishes the immutable key.
+// These identities have a zero digest. The slot ID publishes the immutable key.
 template<bool Insert>
-__device__ int semanticResumeLegacy64Probe(unsigned long long key, unsigned long long hash,
+__device__ int semanticResumeSingleFingerprintProbe(unsigned long long key, unsigned long long hash,
         int& probe, int* overflow, bool* inserted) {
     int result = -1;
     bool done = false;
@@ -5774,7 +5865,9 @@ __device__ int semanticResumeLegacy64Probe(unsigned long long key, unsigned long
                         cuda::memory_order_relaxed, cuda::memory_order_relaxed)) {
                     result = atomicAdd(dSemanticNextStableId, 1) + 1;
                     atomicExch(semanticVisitedKeySlot(slot), key);
-                    if (!dLegacy64KeyOnly) atomicExch(semanticVisitedDigestSlot(slot), 0ULL);
+                    if (dSemanticIdentityMode == 1 && !dLegacy64KeyOnly) {
+                        atomicExch(semanticVisitedDigestSlot(slot), 0ULL);
+                    }
                     idSlot.store(result, cuda::memory_order_release);
                     *inserted = true;
                     done = true;
@@ -5799,7 +5892,7 @@ __device__ int semanticResumeLegacy64Probe(unsigned long long key, unsigned long
 }
 
 __device__ int semanticFindFingerprint(long fp, unsigned long long digest) {
-    if (dSemanticIdentityMode == 2 || dLegacy64KeyOnly) {
+    if (semanticIdentitySingleKey(dSemanticIdentityMode) || dLegacy64KeyOnly) {
         if (digest != 0ULL) return -1;
         return semanticFindFingerprintLayout<false>(fp, digest);
     }
@@ -5808,7 +5901,7 @@ __device__ int semanticFindFingerprint(long fp, unsigned long long digest) {
 
 __device__ int semanticFindOrInsertFingerprint(long fp, unsigned long long digest,
         int* overflow, bool* inserted) {
-    if (dSemanticIdentityMode == 2 || dLegacy64KeyOnly) {
+    if (semanticIdentitySingleKey(dSemanticIdentityMode) || dLegacy64KeyOnly) {
         if (digest != 0ULL) {
             *inserted = false;
             atomicExch(overflow, 1);
@@ -6042,6 +6135,11 @@ __device__ bool checkedStateFingerprint(const long long* heap,
         if constexpr (HasView) return false;
         return normalizedState64(heap, roots, varCount, fp);
     }
+    if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+        if constexpr (HasView) return false;
+        *fp = gpuTlaNewLegacyStateFingerprint(heap, roots, varCount);
+        return true;
+    }
     if (dSemanticIdentityMode == 1) {
         if constexpr (HasView) return false;
         *fp = gpuTlaStateFingerprint(heap, roots, varCount);
@@ -6063,6 +6161,11 @@ __device__ bool checkedStateFingerprint32(const long long* heap,
     if (dSemanticIdentityMode == 2) {
         if constexpr (HasView) return false;
         return normalizedState64(heap, roots, varCount, fp);
+    }
+    if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+        if constexpr (HasView) return false;
+        *fp = gpuTlaNewLegacyStateFingerprint(heap, roots, varCount);
+        return true;
     }
     if (dSemanticIdentityMode == 1) {
         if constexpr (HasView) return false;
@@ -6944,9 +7047,11 @@ __device__ int genericCheckedStageExplicitEdge(
     int targetProbe = 0;
     int targetId = -1;
     if (resumeProbe) {
-        targetFp = gpuTlaStateFingerprint(heap, nextRoots, varCount);
+        targetFp = dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64
+                ? gpuTlaNewLegacyStateFingerprint(heap, nextRoots, varCount)
+                : gpuTlaStateFingerprint(heap, nextRoots, varCount);
         targetHash = gpuTlaMix64(targetFp);
-        targetId = semanticResumeLegacy64Probe<false>(targetFp, targetHash, targetProbe, overflow, inserted);
+        targetId = semanticResumeSingleFingerprintProbe<false>(targetFp, targetHash, targetProbe, overflow, inserted);
 #ifdef TLC_VISITED_DIAGNOSTICS
         if (targetId > 0) atomicAdd(&dVisitedProbeCounters.earlyHits, 1ULL);
 #endif
@@ -7030,7 +7135,7 @@ __device__ int genericCheckedStageExplicitEdge(
     if (resumeProbe) {
         *inserted = false;
         if (targetId < 0) {
-            targetId = semanticResumeLegacy64Probe<true>(
+            targetId = semanticResumeSingleFingerprintProbe<true>(
                     targetFp, targetHash, targetProbe, overflow, inserted);
         }
     } else {
@@ -8657,6 +8762,11 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
     gGenericHashCapacity = hashCapacity > 0 ? nextPow2Int((int) hashCapacity) : nextPow2Int(gGenericMaxStates * 2);
     gGenericGpuSegmented = frontierMode == 2;
     gGenericSegmented = frontierMode != 0;
+    if (identityMode == GPU_IDENTITY_NEW_LEGACY64 && !gGenericGpuSegmented) {
+        gpuCsrCycleInvalid(env, "new-legacy64 identity requires gpu-segmented");
+        freeGenericResidentGpu();
+        return;
+    }
     gGenericGcEnabled = frontierMode == 1 || (frontierMode == 0 && gcEnabled == JNI_TRUE);
     gGenericGcThresholdPercent = gcThresholdPercent < 10 ? 10
             : (gcThresholdPercent > 95 ? 95 : (int) gcThresholdPercent);
@@ -8667,7 +8777,8 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierInit(J
     gGpuSourceCapacity = gpuInputMaxStates > 0
             ? std::min(gGenericMaxStates, (int) gpuInputMaxStates)
             : gGenericMaxStates;
-    if ((sortStride || traversalTrace) && (!gSemanticPendingEnabled || !gGenericGpuSegmented || identityMode == 1)) {
+    if ((sortStride || traversalTrace) && (!gSemanticPendingEnabled || !gGenericGpuSegmented
+            || identityMode == 1 || identityMode == GPU_IDENTITY_NEW_LEGACY64)) {
         gpuCsrCycleInvalid(env, "requested GPU fingerprint traversal requires checked semantic gpu-segmented with fp64-digest or normalized64");
         freeGenericResidentGpu();
         return;
@@ -9111,7 +9222,7 @@ JNIEXPORT jint JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticVisitedLayout
 extern "C"
 JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticIdentityPrepare(
         JNIEnv* env, jclass, jint version, jint mode, jint layout) {
-    if (version != 1 || mode < 0 || mode > 2 || layout != (mode == 2 ? 2 : 1)
+    if (version != 1 || !semanticIdentitySupported(mode) || layout != (semanticIdentitySingleKey(mode) ? 2 : 1)
             || !gSemanticPendingEnabled || gGenericHeap != NULL
             || gSemanticIdentityPrepared || gSemanticIdentityConfigured || gSemanticIdentityStarted
             || (mode != 0 && gSemanticPendingPermutationCount != 1)) {
@@ -9191,7 +9302,7 @@ JNIEXPORT jlongArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticVisited
 extern "C"
 JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticIdentityConfigure(
         JNIEnv* env, jclass, jint mode) {
-    if (mode < 0 || mode > 2 || !gSemanticPendingEnabled
+    if (!semanticIdentitySupported(mode) || !gSemanticPendingEnabled
             || gSemanticNextStableId == NULL || gGenericHeap == NULL
             || gSemanticIdentityConfigured || gSemanticIdentityStarted
             || (mode != 0 && (gSemanticPendingPermutationCount != 1 || gSemanticViewMode != 0))) {
@@ -12386,9 +12497,10 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_configureGeneration(
 extern "C"
 JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_enableResumableVisitedProbe(
         JNIEnv* env, jclass) {
-    if (!gGenericGpuSegmented || !gSemanticPendingEnabled || gSemanticIdentityMode != 1
+    if (!gGenericGpuSegmented || !gSemanticPendingEnabled
+            || (gSemanticIdentityMode != 1 && gSemanticIdentityMode != GPU_IDENTITY_NEW_LEGACY64)
             || gSemanticPendingPermutationCount != 1 || gSemanticViewMode != 0) {
-        gpuCsrCycleInvalid(env, "resumable visited probe requires legacy64 GPU-segmented identity");
+        gpuCsrCycleInvalid(env, "resumable visited probe requires legacy64 or new-legacy64 GPU-segmented identity");
         return;
     }
     const bool enabled = true;
@@ -12785,7 +12897,7 @@ JNIEXPORT jintArray JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticValidati
     env->GetLongArrayRegion(fingerprintArray, 0, count, fingerprints.data());
     env->GetLongArrayRegion(digestArray, 0, count, digests.data());
     if (env->ExceptionCheck()) return NULL;
-    if (gSemanticIdentityMode == 2 || gLegacy64KeyOnly) {
+    if (semanticIdentitySingleKey(gSemanticIdentityMode) || gLegacy64KeyOnly) {
         for (int i = 0; i < count; i++) {
             if (digests[i] != 0) {
                 gpuCsrCycleInvalid(env, "single-key visited requires zero digest input");

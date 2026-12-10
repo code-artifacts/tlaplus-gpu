@@ -260,8 +260,10 @@ public final class GpuTlaCheckedFrontier {
                 descriptor.readStringId(),
                 descriptor.writeStringId());
         if (gpuSemantic) {
-            final int identity = descriptor.identity().nativeCode;
-            GPUCheckedKernel.semanticIdentityPrepare(1, identity, identity == 2 ? 2 : 1);
+            final GpuCheckedIdentity identity = descriptor.identity();
+            final boolean singleKey = identity == GpuCheckedIdentity.NORMALIZED64
+                    || identity == GpuCheckedIdentity.NEW_LEGACY64;
+            GPUCheckedKernel.semanticIdentityPrepare(1, identity.nativeCode, singleKey ? 2 : 1);
             if (presort || traceTraversal) GPUCheckedKernel.semanticTraversalPrepare(sortWords, traceTraversal);
         }
         GPUCheckedKernel.genericFrontierInit(nativeMaxStates, varCount, requestedHeapWords, hashCapacity,
@@ -299,13 +301,16 @@ public final class GpuTlaCheckedFrontier {
         }
         if (Boolean.getBoolean("tlc.gpu.checked.visited.resume")
                 && gpuSegmented && unified && ir.view() == null
-                && descriptor.identity() == GpuCheckedIdentity.LEGACY64
+                && (descriptor.identity() == GpuCheckedIdentity.LEGACY64
+                        || descriptor.identity() == GpuCheckedIdentity.NEW_LEGACY64)
                 && plan != null && plan.usesCheckedPath()
                 && !plan.requirements().contains(Requirement.SYMMETRY)) {
             GPUCheckedKernel.enableResumableVisitedProbe();
             System.out.println("GPU visited: resumable probe enabled");
         }
-        if (gpuSemantic && Boolean.getBoolean("tlc.gpu.checked.visited.layout.report")) {
+        if (gpuSemantic && (descriptor.identity() == GpuCheckedIdentity.NEW_LEGACY64
+                && Boolean.getBoolean(GpuCheckedExecutionPlan.REPORT_PROPERTY)
+                || Boolean.getBoolean("tlc.gpu.checked.visited.layout.report"))) {
             System.out.println("GPU visited layout v1: "
                     + Arrays.toString(GPUCheckedKernel.semanticVisitedLayout(1)));
         }

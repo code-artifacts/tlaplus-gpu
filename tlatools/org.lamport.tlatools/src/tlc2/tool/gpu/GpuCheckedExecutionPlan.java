@@ -86,7 +86,8 @@ public final class GpuCheckedExecutionPlan {
             throw new IllegalArgumentException("unknown GPU fingerprint traversal: " + mode);
         }
         final String backend = System.getProperty(SEMANTIC_BACKEND_PROPERTY, "unified").trim();
-        if ("presort".equals(mode) && (profile != Profile.CHECKED_AUTO || identity == GpuCheckedIdentity.LEGACY64
+        if ("presort".equals(mode) && (profile != Profile.CHECKED_AUTO
+                || identity == GpuCheckedIdentity.LEGACY64 || identity == GpuCheckedIdentity.NEW_LEGACY64
                 || !"unified".equalsIgnoreCase(backend))) {
             throw new IllegalArgumentException("GPU fingerprint presort requires checked-auto GPU semantics and fp64-digest or normalized64");
         }

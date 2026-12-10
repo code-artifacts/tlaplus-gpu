@@ -1,11 +1,12 @@
 # TLC GPU 实验记录
 
-这份索引汇总截至 2026-12-09 的实验材料。归档中的原始命令、日志和哈希清单保留了实测机器上的路径。阅读和引用结果可以直接使用本页的仓库相对链接。复跑时应根据下表设置本机路径，并核对输入与构建的 SHA-256。
+这份索引汇总截至 2026-12-10 的实验材料。归档中的原始命令、日志和哈希清单保留了实测机器上的路径。阅读和引用结果可以直接使用本页的仓库相对链接。复跑时应根据下表设置本机路径，并核对输入与构建的 SHA-256。
 
 ## 实验数据
 
 | 实验 | 结果与证据 |
 | --- | --- |
+| 12 月 10 日 L20 GPU `new-legacy64` | [七对反例、清理审计、计时和复跑命令](new-legacy64-l20.md) |
 | 12 月 8 日 TLC GPU 与 WarpSpec GPU | [对照表](warpspec-20261208/comparison.tsv)、[构建状态](warpspec-20261208/build-status.tsv)、[运行状态](warpspec-20261208/run-status.tsv)、[逐模型命令](warpspec-20261208/reproduction-commands.md)、[输入哈希](warpspec-20261208/inputs.sha256) |
 | 12 月 4 日 TLC GPU，`visited.resume=true` | [批次结果](tlc-20261204/summary.tsv)、[输入哈希](tlc-20261204/inputs.sha256)、[MCPaxos 命令](tlc-20261204/MCPaxos/command.sh)、[MCno 命令](tlc-20261204/MultiPaxos_MCno/command.sh) |
 | 12 月 3 日 TLC GPU，formal legacy64 | [批次结果](tlc-20261203/summary.tsv)、[输入哈希](tlc-20261203/inputs.sha256)、[MCPaxos 命令](tlc-20261203/MCPaxos/command.sh) |

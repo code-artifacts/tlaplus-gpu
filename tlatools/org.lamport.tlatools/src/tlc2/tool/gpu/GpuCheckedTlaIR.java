@@ -540,21 +540,46 @@ public final class GpuCheckedTlaIR {
                     heap, variableNames);
         }
     }
-    /** Identity-based slots for runtime-bound TLA+ formals and EXCEPT at. */
+    /** Symbol bindings and scoped scratch slots in one IR program. */
     static final class LocalSlots {
         private static final int MAX_SLOTS = 64;
         private final IdentityHashMap<Object, Integer> slots = new IdentityHashMap<Object, Integer>();
+        private int nextSlot;
+        private int[] temporarySlots;
+        private int temporaryDepth;
+        private int temporaryCount;
+
         int slot(final Object symbol) {
             Integer existing = slots.get(symbol);
             if (existing != null) return existing.intValue();
-            if (slots.size() >= MAX_SLOTS) {
-                throw new UnsupportedOperationException("GPU TLA+ IR supports at most 64 runtime local bindings");
-            }
-            final int result = slots.size();
+            final int result = allocate();
             slots.put(symbol, Integer.valueOf(result));
             return result;
         }
+
+        int acquireTemporary() {
+            // Keep each allocated scratch slot reserved for its nesting depth.
+            // Previously emitted code may use it while a later symbol is live.
+            if (temporaryDepth == temporaryCount) {
+                final int slot = allocate();
+                if (temporarySlots == null) temporarySlots = new int[MAX_SLOTS];
+                temporarySlots[temporaryCount++] = slot;
+            }
+            return temporarySlots[temporaryDepth++];
+        }
+
+        void releaseTemporary() {
+            temporaryDepth--;
+        }
+
+        private int allocate() {
+            if (nextSlot >= MAX_SLOTS) {
+                throw new UnsupportedOperationException("GPU TLA+ IR supports at most 64 runtime local bindings");
+            }
+            return nextSlot++;
+        }
+
         boolean contains(final Object symbol) { return slots.containsKey(symbol); }
-        int size() { return slots.size(); }
+        int size() { return nextSlot; }
     }
 }

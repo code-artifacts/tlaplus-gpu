@@ -10,6 +10,7 @@ import java.nio.file.Path;
 
 import org.junit.Test;
 
+import tlc2.tool.Action;
 import tlc2.tool.impl.FastTool;
 import tlc2.tool.impl.Tool;
 import util.SimpleFilenameToStream;
@@ -53,6 +54,70 @@ public class GpuCheckedExpressionAnalysisTest {
         } finally {
             ToolIO.setUserDir(previousUserDir);
         }
+    }
+
+    @Test
+    public void compilesRepeatedSubsetFiltersInByzantineNext() {
+        final Path model = AbstractGpuCheckedSimpleModelTest.findRepositoryRoot()
+                .resolve("experiment/middle/Byzantine");
+        final String previousUserDir = ToolIO.getUserDir();
+        try {
+            ToolIO.setUserDir(model.toString());
+            final FastTool tool = new FastTool("", "bcastFolklore", "bcastFolklore",
+                    new SimpleFilenameToStream(new String[] { model.toString() }), Tool.Mode.MC);
+            final GpuCheckedTlaSuccessorIR ir = GpuCheckedTlaSuccessorCompiler.compileActions(
+                    tool, tool.getInitStates().first(), tool.getActions(), new Action[0]);
+
+            final long[] program = ir.exprProgram();
+            int loops = 0;
+            for (int pc = 0; pc < program.length; pc += 2) {
+                if (program[pc] == OP_FORALL_BEGIN) loops++;
+            }
+            assertTrue("Next should compile more than 64 subset loops", loops > 64);
+        } finally {
+            ToolIO.setUserDir(previousUserDir);
+        }
+    }
+
+    @Test
+    public void subsetScratchSlotsAreReusableAndNeverBecomeSymbolBindings() {
+        final GpuCheckedTlaIR.LocalSlots locals = new GpuCheckedTlaIR.LocalSlots();
+        final Object enumeration = new Object();
+        final int outer = locals.acquireTemporary();
+        final int inner = locals.acquireTemporary();
+        assertTrue(outer != inner);
+        locals.releaseTemporary();
+        locals.releaseTemporary();
+
+        final int binding = locals.slot(enumeration);
+        assertTrue(binding != outer && binding != inner);
+        for (int branch = 0; branch < 80; branch++) {
+            assertEquals(outer, locals.acquireTemporary());
+            assertEquals(inner, locals.acquireTemporary());
+            assertEquals(binding, locals.slot(enumeration));
+            locals.releaseTemporary();
+            locals.releaseTemporary();
+        }
+        assertEquals(3, locals.size());
+    }
+
+    @Test
+    public void stillRejectsAnActiveSixtyFifthSlot() {
+        final GpuCheckedTlaIR.LocalSlots locals = new GpuCheckedTlaIR.LocalSlots();
+        for (int i = 0; i < 63; i++) {
+            locals.slot(new Object());
+        }
+        final int scratch = locals.acquireTemporary();
+        try {
+            locals.acquireTemporary();
+            org.junit.Assert.fail("a nested loop would require a sixty-fifth slot");
+        } catch (UnsupportedOperationException e) {
+            assertTrue(e.getMessage().contains("64 runtime local bindings"));
+        } finally {
+            locals.releaseTemporary();
+        }
+        assertEquals(scratch, locals.acquireTemporary());
+        locals.releaseTemporary();
     }
 
     @Test
