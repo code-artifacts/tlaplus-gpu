@@ -1,0 +1,14 @@
+9b029467360dba68f11965acedc6ed7e4d0c0f2832586a0493f648086981ac09  /home/ubuntu/tlaplus-gpu/states/new-legacy64-canonical.qlsOYFut/baseline/lib/tla2tools.jar
+1f352db96178aa93261bed6ab35054487ecf2cb0e34210c7675e19a9cbaf08d5  /home/ubuntu/tlaplus-gpu/states/new-legacy64-canonical.qlsOYFut/baseline/lib/libtlc_gpu_checked_semantic.so
+16471383916d7daceca5041fcbfea09104cac446864072286b9cfc58e0b18e3b  /home/ubuntu/tlaplus-gpu/states/new-legacy64-canonical.qlsOYFut/after/lib/tla2tools.jar
+065dcf1e68d32a9aa7821163901682cf6a4ea77fdd4730f7d49a382b5eeee65f  /home/ubuntu/tlaplus-gpu/states/new-legacy64-canonical.qlsOYFut/after/lib/libtlc_gpu_checked_semantic.so
+0cf5c6f46dc09cd29b9b9a259aa28902c7a94a0d0dd1adf2c774c68ac8c57c70  /home/ubuntu/tlaplus-gpu/TwoPhase.tla
+e178d1f7cdb7e98d30ded75f5b1444558f1030b67e60010256b09c49d0df71fb  /home/ubuntu/tlaplus-gpu/TwoPhase.cfg
+3031af47d080599e8d3642b63a432d2d5dc63fe03a529d490e757f0f23947f6f  /home/ubuntu/tlaplus-gpu/TwoPhaseRM7.cfg
+8ecd3726b0bd88adf46e7e9f710ac0f98f88a1b868c99f04a098d8fd7f292617  /home/ubuntu/tlaplus-gpu/TCommit.tla
+988640e4d57d7b9610ec0db361dc91dd2fe68c6dd44d48bffd9ce4cb4852d2ed  /home/ubuntu/tlaplus-gpu/MCPaxos.tla
+6fe457e7c0308827390c040a5c3fd0d8d9f5bd785e940c21527302a503365e8c  /home/ubuntu/tlaplus-gpu/MCPaxos.cfg
+68fb9b230ed6a2f96e7450d712dae88e73f517030aaa9d36c71074b0de6ae79b  /home/ubuntu/tlaplus-gpu/Paxos.tla
+23b056abf301bab5fbdddd1bdb9e56e85a4618b03f392f70cefa820c497858be  /home/ubuntu/tlaplus-gpu/Voting.tla
+137a06d464e0c351815963baa4ba3d280ad0e8857c8cf9e8bd5bba608cb315b9  /home/ubuntu/tlaplus-gpu/Consensus.tla
+720a31f61573f1d925f66c75982b3b539b7bd5b25753b7e233cbf48456b4ada7  /home/ubuntu/tlaplus-gpu/TLAPS.tla

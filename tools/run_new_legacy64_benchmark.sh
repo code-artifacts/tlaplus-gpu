@@ -2,10 +2,12 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-build=$(realpath -- "${1:?Usage: bash tools/run_new_legacy64_benchmark.sh BUILD_LIB_DIR [OUTPUT_DIR]}")
+build=$(realpath -- "${1:?Usage: bash tools/run_new_legacy64_benchmark.sh BASELINE_LIB_DIR [OUTPUT_DIR] [CANDIDATE_LIB_DIR] [PAIRS]}")
 run_root=$(realpath -m -- "${2:-$(mktemp -d "${TMPDIR:-/tmp}/tlc-identity-benchmark.XXXXXXXX")}")
-jar="$build/tla2tools.jar"
-library="$build/libtlc_gpu_checked_semantic.so"
+candidate=
+if [[ -n ${3:-} ]]; then candidate=$(realpath -- "$3"); fi
+pairs=${4:-3}
+[[ $pairs =~ ^[1-9][0-9]*$ ]]
 mkdir -p -- "$run_root"
 printf 'Logs: %s\n' "$run_root"
 
@@ -23,16 +25,17 @@ mkdir -p -- "$repo/states/formal-legacy64"
 exec 9>"$repo/states/formal-legacy64/gpu0.lock"
 flock 9
 [[ -z $(nvidia-smi -i 0 --query-compute-apps=pid --format=csv,noheader) ]] || {
-    printf 'An existing CUDA process is using GPU 0\n' >&2
-    exit 1
+    printf 'Waiting for existing CUDA work on GPU 0\n' >&2
+    while [[ -n $(nvidia-smi -i 0 --query-compute-apps=pid --format=csv,noheader) ]]; do sleep 10; done
 }
 
-sha256sum "$jar" "$library" "$repo/"{TwoPhase.tla,TwoPhase.cfg,TCommit.tla,MCPaxos.tla,MCPaxos.cfg,Paxos.tla,Voting.tla,Consensus.tla,TLAPS.tla} >"$run_root/inputs.sha256"
+libraries=("$build/"{tla2tools.jar,libtlc_gpu_checked_semantic.so})
+if [[ -n $candidate ]]; then libraries+=("$candidate/"{tla2tools.jar,libtlc_gpu_checked_semantic.so}); fi
+sha256sum "${libraries[@]}" "$repo/"{TwoPhase.tla,TwoPhase.cfg,TwoPhaseRM7.cfg,TCommit.tla,MCPaxos.tla,MCPaxos.cfg,Paxos.tla,Voting.tla,Consensus.tla,TLAPS.tla} >"$run_root/inputs.sha256"
 nvidia-smi -i 0 --query-gpu=name,uuid,driver_version --format=csv >"$run_root/gpu.csv"
 /usr/bin/java -version >"$run_root/java.txt" 2>&1
 common=(
     -Xms512m -Xmx32g -XX:+UseParallelGC
-    "-Djava.library.path=$build"
     -Dtlc2.TLCGlobals.useGPU=true
     -Dtlc.gpu.generic.force=true
     -Dtlc.gpu.generic.execution.profile=checked-auto
@@ -60,49 +63,84 @@ common=(
     -Dtlc.gpu.checked.next.layout=auto
     -Dtlc.gpu.checked.generation.adaptive=true
 )
-printf 'model\ttrial\tidentity\tTLC Finished in\n' >"$run_root/timings.tsv"
-for trial in 1 2 3; do
+printf 'model\ttrial\tarm\twall_s\tgenerated\tdistinct\tdepth\texpanded\tTLC Finished in\n' >"$run_root/timings.tsv"
+run_model() {
+    local model=$1 config=$2 trial=$3 arm=$4 lib=$5 identity=$6 hash_capacity=$7
+    shift 7
+    local out="$run_root/$model-$trial-$arm" jar="$lib/tla2tools.jar" library="$lib/libtlc_gpu_checked_semantic.so"
+    local finished wall depth generated distinct expanded
+    mkdir -- "$out"
+    sha256sum --check --strict --status "$run_root/inputs.sha256"
+    local -a command=(/usr/bin/java "${common[@]}" "-Djava.library.path=$lib"
+        "-Dtlc.gpu.checked.identity=$identity" "-Dtlc.gpu.generic.hash.capacity=$hash_capacity"
+        "$@" "-Djava.io.tmpdir=$out" "-Xlog:library=debug:file=$out/library.log" -jar "$jar"
+        -noGenerateSpecTE -workers 1 -fp 80 -seed -4330492216481199137 -checkpoint 0
+        -metadir "$out/states" -config "$repo/$config" -modelcheck "$repo/$model.tla")
+    local -a env_args=(env "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" "LD_LIBRARY_PATH=$lib:/usr/local/cuda/lib64")
+    {
+        printf 'cd %q && ' "$out"
+        printf '%q ' "${env_args[@]}" "${command[@]}"
+        printf '\n'
+    } >"$out/command.sh"
+    printf '%s %s\n' "$(date -Is)" "$out"
+    (cd "$out" && /usr/bin/time -f '%e' -o wall.txt "${env_args[@]}" "${command[@]}") >"$out/run.log" 2>&1
+    grep -Fq "identityMode=$identity" "$out/run.log"
+    grep -Fq 'enabled=state invariants, deadlock checking' "$out/run.log"
+    grep -Fq 'GPU visited: resumable probe enabled' "$out/run.log"
+    grep -Fq "Loaded library $library" "$out/library.log"
+    grep -Fq 'Model checking completed. No error has been found.' "$out/run.log"
+    grep -E '^[0-9]+ states generated, [0-9]+ distinct states found, 0 states left on queue\.$' "$out/run.log" >"$out/totals.txt"
+    if grep -Eq '^VISITED_PROBE|^INV_CALL|^NORMALIZED_FUSED_EVENT' "$out/run.log"; then
+        printf 'Unexpected diagnostic counters in %s/run.log\n' "$out" >&2
+        exit 1
+    fi
+    sed -nE 's/^GPU progress:.*depth=([0-9]+), frontier=([0-9]+), generated=([0-9]+), distinct=([0-9]+),.*/\1\t\2\t\3\t\4/p'         "$out/run.log" >"$out/layers.tsv"
+    test -s "$out/layers.tsv"
+    depth=$(tail -n1 "$out/layers.tsv" | cut -f1)
+    read -r generated _ _ distinct _ <"$out/totals.txt"
+    # Completed safety BFS with no queue remainder expanded every admitted state.
+    expanded=$distinct
+    finished=$(sed -n 's/^Finished in \(.*\) at (.*/\1/p' "$out/run.log")
+    wall=$(cat "$out/wall.txt")
+    test -n "$finished"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n'         "$model" "$trial" "$arm" "$wall" "$generated" "$distinct" "$depth" "$expanded" "$finished" >>"$run_root/timings.tsv"
+}
+
+if [[ -n $candidate ]]; then
+    for arm in before after; do
+        lib=$build
+        if [[ $arm == after ]]; then lib=$candidate; fi
+        run_model TwoPhase TwoPhaseRM7.cfg warmup "$arm" "$lib" new-legacy64 1048576             -Dtlc.gpu.generic.heap.extra.words=33554432
+    done
+fi
+
+for ((trial=1; trial<=pairs; trial++)); do
     order=(legacy64 new-legacy64)
-    if [[ $trial == 2 ]]; then order=(new-legacy64 legacy64); fi
-    for model in TwoPhase MCPaxos; do
+    if [[ -n $candidate ]]; then order=(before after); fi
+    if (( trial % 2 == 0 )); then order=("${order[1]}" "${order[0]}"); fi
+    for model in MCPaxos TwoPhase; do
         hash_capacity=268435456
         if [[ $model == TwoPhase ]]; then hash_capacity=536870912; fi
-        for identity in "${order[@]}"; do
-            out="$run_root/$model-$trial-$identity"
-            mkdir -- "$out"
-            sha256sum --check --strict --status "$run_root/inputs.sha256"
-            command=(/usr/bin/java "${common[@]}" "-Dtlc.gpu.checked.identity=$identity"
-                "-Dtlc.gpu.generic.hash.capacity=$hash_capacity" "-Djava.io.tmpdir=$out"
-                "-Xlog:library=debug:file=$out/library.log" -jar "$jar"
-                -noGenerateSpecTE -workers 1 -fp 80 -seed -4330492216481199137 -checkpoint 0
-                -metadir "$out/states" -config "$repo/$model.cfg" -modelcheck "$repo/$model.tla")
-            {
-                printf 'cd %q && \\\n' "$out"
-                printf '%q ' env "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" "${command[@]}"
-                printf '\n'
-            } >"$out/command.sh"
-            printf '%s %s\n' "$(date -Is)" "$out"
-            (cd "$out" && "${command[@]}") >"$out/run.log" 2>&1
-            grep -Fq "identityMode=$identity" "$out/run.log"
-            grep -Fq 'enabled=state invariants, deadlock checking' "$out/run.log"
-            grep -Fq 'GPU visited: resumable probe enabled' "$out/run.log"
-            grep -Fq "Loaded library $library" "$out/library.log"
-            grep -Fq 'Model checking completed. No error has been found.' "$out/run.log"
-            grep -E '^[0-9]+ states generated, [0-9]+ distinct states found, 0 states left on queue\.$' "$out/run.log" >"$out/totals.txt"
-            if grep -Eq '^VISITED_PROBE|^INV_CALL|^NORMALIZED_FUSED_EVENT' "$out/run.log"; then
-                printf 'Unexpected diagnostic counters in %s/run.log\n' "$out" >&2
-                exit 1
+        for arm in "${order[@]}"; do
+            lib=$build
+            identity=$arm
+            if [[ -n $candidate ]]; then
+                identity=new-legacy64
+                if [[ $arm == after ]]; then lib=$candidate; fi
             fi
-            sed -nE 's/^GPU progress:.*depth=([0-9]+), frontier=([0-9]+), generated=([0-9]+), distinct=([0-9]+),.*/\1\t\2\t\3\t\4/p' "$out/run.log" >"$out/layers.tsv"
-            test -s "$out/layers.tsv"
-            if ! cmp -s -- "$run_root/$model-1-legacy64/layers.tsv" "$out/layers.tsv" ||
-                    ! cmp -s -- "$run_root/$model-1-legacy64/totals.txt" "$out/totals.txt"; then
-                printf 'Layer counts differ for %s. See %s/layers.tsv\n' "$model" "$out" >&2
-                exit 1
-            fi
-            finished=$(sed -n 's/^Finished in \(.*\) at (.*/\1/p' "$out/run.log")
-            test -n "$finished"
-            printf '%s\t%s\t%s\t%s\n' "$model" "$trial" "$identity" "$finished" >>"$run_root/timings.tsv"
+            run_model "$model" "$model.cfg" "$trial" "$arm" "$lib" "$identity" "$hash_capacity"
         done
+        if [[ -n $candidate ]]; then
+            a="$run_root/$model-$trial-before"
+            b="$run_root/$model-$trial-after"
+        else
+            a="$run_root/$model-1-legacy64"
+            b="$run_root/$model-$trial-new-legacy64"
+        fi
+        if ! cmp -s -- "$a/layers.tsv" "$b/layers.tsv" || ! cmp -s -- "$a/totals.txt" "$b/totals.txt"; then
+            diff -u "$a/layers.tsv" "$b/layers.tsv" >"$b/layer-count-diff.txt" || true
+            printf 'Layer or total counts differ for %s trial %s. Logs: %s %s\n' "$model" "$trial" "$a" "$b" >&2
+            if [[ -z $candidate ]]; then exit 1; fi
+        fi
     done
 done

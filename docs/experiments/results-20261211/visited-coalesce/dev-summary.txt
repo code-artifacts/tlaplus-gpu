@@ -1,0 +1,9 @@
+rm7
+  base: 1.901s (pass), 1.912s (pass), 1.909s (pass), 1.921s (pass), 1.947s (pass), 1.924s (pass), 1.910s (pass)
+  on: 1.779s (pass), 1.787s (pass), 1.798s (pass), 1.791s (pass), 1.782s (pass), 1.791s (pass), 1.784s (pass)
+  1.912s -> 1.787s, 1.0701x, +6.55% less wall, win; layer counts match
+dijkstra
+  base: 5.906s (pass), 5.869s (pass), 5.761s (pass), 5.773s (pass), 5.785s (pass), 5.785s (pass), 5.743s (pass)
+  on: 5.637s (pass), 5.637s (pass), 5.673s (pass), 5.662s (pass), 5.662s (pass), 5.642s (pass), 5.634s (pass)
+  5.785s -> 5.642s, 1.0252x, +2.46% less wall, no qualifying win; layer counts match
+completed model geomean=1.0474x; wins=1, regressions=0, incomplete=0

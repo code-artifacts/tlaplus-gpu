@@ -1,0 +1,25 @@
+peterson
+  base: n=7 samples=[1.60692, 1.59543, 1.61791, 1.60047, 1.59693, 1.6001, 1.59321] median=1.60010s range=1.59321–1.61791s MAD=0.00467s TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']] sites=[]
+  off: n=7 samples=[1.59936, 1.59814, 1.60006, 1.60512, 1.60005, 1.60878, 1.59971] median=1.60005s range=1.59814–1.60878s MAD=0.00069s TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']] sites=['disabled']
+  on: n=7 samples=[1.59481, 1.59685, 1.60369, 1.59984, 1.60066, 1.60344, 1.60316] median=1.60066s range=1.59481–1.60369s MAD=0.00278s TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']] sites=['18 single-step paths (other paths use the original evaluator)']
+  layers and totals agree: True
+  A/C=0.99965x (-0.035%), B/C=0.99962x (-0.038%)
+  base/on wins=3/7
+  off/on wins=4/7
+synchronous-consensus
+  base: n=7 samples=[1.75303, 1.74611, 1.74379, 1.73882, 1.74598, 1.74345, 1.74424] median=1.74424s range=1.73882–1.75303s MAD=0.00174s TLC=[['01s'], ['01s'], ['01s'], ['01s'], ['01s'], ['01s'], ['01s']] sites=[]
+  off: n=7 samples=[1.75835, 1.74868, 1.74495, 1.7506, 1.74587, 1.74043, 1.74971] median=1.74868s range=1.74043–1.75835s MAD=0.00281s TLC=[['01s'], ['01s'], ['01s'], ['01s'], ['01s'], ['01s'], ['01s']] sites=['disabled']
+  on: n=7 samples=[1.75977, 1.75457, 1.73844, 1.746, 1.74753, 1.75111, 1.74549] median=1.74753s range=1.73844–1.75977s MAD=0.00358s TLC=[['01s'], ['01s'], ['01s'], ['01s'], ['01s'], ['01s'], ['01s']] sites=['34 single-step paths (other paths use the original evaluator)']
+  layers and totals agree: True
+  A/C=0.99812x (-0.189%), B/C=1.00066x (+0.066%)
+  base/on wins=1/7
+  off/on wins=3/7
+gcd
+  base: n=7 samples=[1.56736, 1.55576, 1.568, 1.5461, 1.54933, 1.55383, 1.55158] median=1.55383s range=1.54610–1.56800s MAD=0.00450s TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']] sites=[]
+  off: n=7 samples=[1.55665, 1.5553, 1.55732, 1.54961, 1.56366, 1.55261, 1.55775] median=1.55665s range=1.54961–1.56366s MAD=0.00135s TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']] sites=['disabled']
+  on: n=7 samples=[1.55694, 1.56304, 1.56049, 1.55587, 1.5552, 1.55525, 1.55922] median=1.55694s range=1.55520–1.56304s MAD=0.00174s TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']] sites=['0 single-step paths (other paths use the original evaluator)']
+  layers and totals agree: True
+  A/C=0.99800x (-0.200%), B/C=0.99981x (-0.019%)
+  base/on wins=2/7
+  off/on wins=1/7
+equal-row geometric mean A/C=0.99859x B/C=1.00003x worst A/C savings=-0.200%

@@ -22,7 +22,8 @@ public final class GpuLegacy64Checks {
     }
     static long hash(long[] heap, int root) {
         long h = heap[root]; int tag = (int)(h >>> 56), n = (int)((h >>> 32) & 0xffffffL);
-        long fp = mix((GOLD ^ (long)tag * 0x100000001b3L) ^ h), sum = 0, xor = 0;
+        long identityHeader = tag == CheckedValueEncoder.TAG_SET_ENUM ? h & ~1L : h;
+        long fp = mix((GOLD ^ (long)tag * 0x100000001b3L) ^ identityHeader), sum = 0, xor = 0;
         switch (tag) {
         case 0: case 1: case 2: return fp;
         case 9: return mix(fp ^ mix(heap[root + 1]));

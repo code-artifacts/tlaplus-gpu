@@ -1,0 +1,13 @@
+slush
+  base: 16.713s (pass), 16.908s (pass), 16.947s (pass), 17.106s (pass), 16.722s (pass), 17.022s (pass), 16.832s (pass)
+  on: 16.787s (pass), 16.616s (pass), 16.712s (pass), 17.040s (pass), 16.558s (pass), 16.656s (pass), 16.546s (pass)
+  16.908s -> 16.656s, 1.0151x, +1.49% less wall, no qualifying win; layer counts match
+byzantine
+  base: 120.160s (other)
+  on: 117.449s (other)
+  incomplete; excluded from speed aggregate
+coffee
+  base: 13.651s (pass), 13.802s (pass), 13.349s (pass), 13.216s (pass), 13.687s (pass), 13.348s (pass), 13.792s (pass)
+  on: 13.554s (pass), 13.309s (pass), 13.153s (pass), 13.188s (pass), 13.566s (pass), 13.479s (pass), 13.192s (pass)
+  13.651s -> 13.309s, 1.0257x, +2.51% less wall, no qualifying win; layer counts match
+completed model geomean=1.0204x; wins=0, regressions=0, incomplete=1

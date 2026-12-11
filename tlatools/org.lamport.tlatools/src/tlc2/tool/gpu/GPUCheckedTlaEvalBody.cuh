@@ -192,6 +192,55 @@
             if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(heap, (int) nextRoots[operand]))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
             pc += 2;
             break;
+#ifdef TLC_RUST_IR
+        case GPU_TLA_IR_CACHED_PAIR_MEMBER: {
+            // On a memo miss execute the original LOAD_LOCAL and its unchanged tail.
+            // A hit has exactly the operands of the unfused TUPLE, APPLY and MEMBER.
+            if (heapWords < 0 && localRoots && sp <= 253) {
+                const auto descriptor = (unsigned long long)program[pc+7];
+                const int site = (descriptor >> 32) & 7;
+                const int end = (int)descriptor;
+                const int x = (int)operand, y = (int)program[pc+3], k = (int)program[end+1];
+                auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
+                if ((arena->expressionValid & (1 << site)) && arena->expressionKeys[site] == -1
+                        && arena->expressionValues[site] >= 0 && x < localCount && y < localCount
+                        && k < localCount && localRoots[x] >= 0 && localRoots[y] >= 0 && localRoots[k] >= 0) {
+                    const GpuTlaValueRef f{heap, arena->expressionValues[site]}, key{heap, (int)localRoots[k]};
+                    GpuTlaValueRef set;
+                    if (gpuTlaFcnApply(f, key, &set) && gpuTlaTag(gpuTlaHeader(set)) == GPU_TLA_TAG_SET_ENUM) {
+                        const GpuTlaValueRef left{heap,(int)localRoots[x]}, right{heap,(int)localRoots[y]};
+                        const int n = gpuTlaArity(gpuTlaHeader(set));
+                        bool hit = false, supported = true;
+                        for (int i=0; i<n && !hit; ++i) {
+                            const auto elem = gpuTlaChild(set,i);
+                            if (gpuTlaTag(gpuTlaHeader(elem)) != GPU_TLA_TAG_TUPLE) { supported = false; break; }
+                            hit = gpuTlaArity(gpuTlaHeader(elem)) == 2
+                                && gpuTlaEqualsDispatch(left,gpuTlaChild(elem,0))
+                                && gpuTlaEqualsDispatch(right,gpuTlaChild(elem,1));
+                        }
+                        if (supported) {
+#ifdef TLC_VERIFY_RUST_IR
+                            // Replay the unfused operation on these very same heap values.
+                            const int elems[2] = {left.offset, right.offset};
+                            GpuTlaValueRef original;
+                            if (!gpuTlaAllocTuple(heap, heapTop, heapWords, elems, 2, &original))
+                                return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                            const bool expected = gpuTlaMember(original, set);
+                            if (expected != hit) return GPU_TLA_IR_STATUS_BAD_OPCODE;
+                            if (atomicAdd(&rustPairSamples[hit], 1U) < 250U)
+                                printf("RUST_PAIR_REPLAY pc=%d left=%d right=%d set=%d expected=%d actual=%d\n",
+                                        pc, left.offset, right.offset, set.offset, expected, hit);
+#endif
+                            stack[sp++] = gpuTlaBoolSlot(hit);
+                            pc = end + 6;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        [[fallthrough]];
+#endif
         case GPU_TLA_IR_LOAD_LOCAL:
             if (operand < 0 || operand >= localCount || localRoots == NULL || localRoots[(int) operand] < 0) return GPU_TLA_IR_STATUS_TYPE_ERROR;
             if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(heap, (int) localRoots[(int) operand]))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;

@@ -909,6 +909,7 @@ static const int GPU_TLA_TAG_INTERVAL = 8;
 static const int GPU_TLA_TAG_STRING = 9;
 static const int GPU_TLA_TAG_OPAQUE = 255;
 
+static const unsigned int GPU_TLA_SET_UNIQUE = 1U;
 static const int GPU_TLA_FCN_DOMAIN_EXPLICIT = 0;
 static const int GPU_TLA_FCN_DOMAIN_INTERVAL = 1;
 static const size_t GPU_TLA_DEFAULT_STACK_BYTES = 65536;
@@ -1028,6 +1029,8 @@ static int** gSemanticVisitedIdPages = NULL;
 static std::vector<unsigned long long*> gSemanticVisitedKeyPageHost;
 static std::vector<unsigned long long*> gSemanticVisitedDigestPageHost;
 static std::vector<int*> gSemanticVisitedIdPageHost;
+// Page directories also index slabs; only the slab bases own allocations.
+static std::vector<void*> gSemanticVisitedSlabs;
 static int* gSemanticNextStableId = NULL;
 static unsigned long long* gSemanticSnapshotCacheKeys = NULL;
 static unsigned long long* gSemanticSnapshotCacheDigests = NULL;
@@ -1039,6 +1042,7 @@ __device__ bool dResumableVisitedProbe = false;
 #ifdef TLC_VISITED_DIAGNOSTICS
 struct VisitedProbeCounters {
     unsigned long long earlyHits, probes, cas, resumed, resumedPastSlot;
+    unsigned long long stagedEdges, targetFingerprints, sourceFingerprints;
 };
 __device__ VisitedProbeCounters dVisitedProbeCounters;
 #endif
@@ -1405,7 +1409,9 @@ __host__ __device__ unsigned long long gpuTlaFingerprint(const GpuTlaValueRef v)
     const long long h = gpuTlaHeader(v);
     const int tag = gpuTlaTag(h);
     const int arity = gpuTlaArity(h);
-    unsigned long long fp = gpuTlaMix64(gpuTlaTagSalt(tag) ^ (unsigned long long) h);
+    const auto identityHeader = (unsigned long long)h
+            & ~(tag == GPU_TLA_TAG_SET_ENUM ? (unsigned long long)GPU_TLA_SET_UNIQUE : 0ULL);
+    unsigned long long fp = gpuTlaMix64(gpuTlaTagSalt(tag) ^ identityHeader);
 
     switch (tag) {
     case GPU_TLA_TAG_NULL:
@@ -1519,7 +1525,9 @@ __device__ __noinline__ bool gpuTlaShallowFingerprint(
     const long long h = gpuTlaHeader(v);
     const int tag = gpuTlaTag(h);
     const int arity = gpuTlaArity(h);
-    unsigned long long fp = gpuTlaMix64(gpuTlaTagSalt(tag) ^ (unsigned long long) h);
+    const auto identityHeader = (unsigned long long)h
+            & ~(tag == GPU_TLA_TAG_SET_ENUM ? (unsigned long long)GPU_TLA_SET_UNIQUE : 0ULL);
+    unsigned long long fp = gpuTlaMix64(gpuTlaTagSalt(tag) ^ identityHeader);
     if (tag == GPU_TLA_TAG_TUPLE) {
         for (int i = 0; i < arity; i++) {
             unsigned long long child = 0ULL;
@@ -1608,75 +1616,6 @@ __device__ __forceinline__ unsigned long long gpuTlaFingerprintDispatch(
     return gpuTlaShallowFingerprint(v, &fp) ? fp : gpuTlaFingerprint(v);
 }
 
-// The value headers still distinguish storage representations, as in legacy64.
-__device__ __forceinline__ unsigned long long newLegacyAppend(unsigned long long hash,
-        unsigned long long word) {
-    return gpuTlaMix64(hash + word);
-}
-
-__device__ __noinline__ unsigned long long gpuTlaNewLegacyValueFingerprint(const GpuTlaValueRef value);
-
-__device__ __forceinline__ unsigned long long newLegacyChildFingerprint(const GpuTlaValueRef value) {
-    unsigned long long hash;
-    return gpuTlaLeafFingerprint(value, &hash) ? hash : gpuTlaNewLegacyValueFingerprint(value);
-}
-
-__device__ __noinline__ unsigned long long gpuTlaNewLegacyValueFingerprint(const GpuTlaValueRef value) {
-    const auto header = gpuTlaHeader(value);
-    const int tag = gpuTlaTag(header);
-    const int arity = gpuTlaArity(header);
-    const auto seed = gpuTlaMix64(gpuTlaTagSalt(tag) ^ (unsigned long long)header);
-    if (tag == GPU_TLA_TAG_TUPLE) {
-        auto hash = seed;
-        for (int i = 0; i < arity; ++i) {
-            hash = newLegacyAppend(hash, newLegacyChildFingerprint(gpuTlaChild(value, i)));
-        }
-        return hash;
-    }
-    const bool function = tag == GPU_TLA_TAG_FCN_RCD;
-    if (function && gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_INTERVAL) {
-        // Bounds and values are distinct words in this representation.
-        auto hash = newLegacyAppend(newLegacyAppend(seed, gpuTlaPayload(value, 0)),
-                gpuTlaPayload(value, 1));
-        for (int i = 0; i < arity; ++i) {
-            const GpuTlaValueRef element{value.heap, (int)gpuTlaPayload(value, i + 2)};
-            hash = newLegacyAppend(hash, newLegacyChildFingerprint(element));
-        }
-        return hash;
-    }
-    const bool set = tag == GPU_TLA_TAG_SET_ENUM;
-    const bool record = tag == GPU_TLA_TAG_RECORD;
-    if (!set && !record && !(function && gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_EXPLICIT)) return seed;
-
-    unsigned long long sum1 = 0, sum2 = 0;
-    for (int i = 0; i < arity; ++i) {
-        unsigned long long item;
-        if (set) {
-            item = newLegacyChildFingerprint(gpuTlaChild(value, i));
-        } else {
-            const auto first = gpuTlaPayload(value, i);
-            const auto key = record ? (unsigned long long)first
-                    : newLegacyChildFingerprint({value.heap, (int)first});
-            const GpuTlaValueRef element{value.heap, (int)gpuTlaPayload(value, arity + i)};
-            item = newLegacyAppend(newLegacyAppend(0x243f6a8885a308d3ULL, key),
-                    newLegacyChildFingerprint(element));
-        }
-        sum1 += newLegacyAppend(0x13198a2e03707344ULL, item);
-        sum2 += newLegacyAppend(0xa4093822299f31d0ULL, item);
-    }
-    return newLegacyAppend(newLegacyAppend(seed, sum1), sum2);
-}
-
-template<typename Root>
-__device__ unsigned long long gpuTlaNewLegacyStateFingerprint(const long long* heap,
-        const Root* roots, int varCount) {
-    unsigned long long hash = 0x6a09e667f3bcc909ULL ^ (unsigned long long)varCount;
-    for (int i = 0; i < varCount; ++i) {
-        hash = newLegacyAppend(hash, newLegacyChildFingerprint({heap, (int)roots[i]}));
-    }
-    return hash;
-}
-
 // A semantic reference can denote a heap value or one of the virtual values
 // used while normalizing intervals, tuple domains, and record field names.
 struct GpuSemanticRef {
@@ -1754,6 +1693,8 @@ __device__ __forceinline__ unsigned long long semanticStringId(
     return ref.virtualTag == GPU_TLA_TAG_STRING ? ref.virtualString
             : (unsigned long long) ref.heap[ref.offset + 1];
 }
+
+#include "GPUCheckedNewLegacy64.cuh"
 
 __device__ int semanticStringIndex(unsigned long long id) {
     int low = 0;
@@ -2615,6 +2556,13 @@ static const int GPU_TLA_IR_POWERSET_MEMBER = 79;
 static const int GPU_TLA_IR_FCN_POWERSET_MEMBER = 80;
 static const int GPU_TLA_IR_INVARIANT_MEMO_BEGIN = 81;
 static const int GPU_TLA_IR_INVARIANT_MEMO_END = 82;
+#ifdef TLC_RUST_IR
+static const int GPU_TLA_IR_CACHED_PAIR_MEMBER = 83;
+extern "C" size_t tlc_plan_pair_members(long long*, size_t);
+#ifdef TLC_VERIFY_RUST_IR
+__device__ unsigned int rustPairSamples[2] = {};
+#endif
+#endif
 // Packed by GpuCheckedTlaSuccessorIR.semanticDeviceExprLens. The low word
 // remains the length; bare lengths keep the launch-selected interpreter.
 static constexpr unsigned long long GPU_TLA_EXPR_PLAIN = 1ULL << 32;
@@ -2918,7 +2866,7 @@ __device__ bool gpuTlaDomain(long long* heap, int* heapTop, int heapWords,
         const int setWords = 1 + arity;
         int offset;
         if (!gpuTlaAllocWords(heap, heapTop, heapWords, setWords + 2 * arity, &offset)) return false;
-        heap[offset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, arity, 0U);
+        heap[offset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, arity, GPU_TLA_SET_UNIQUE);
         for (int i = 0; i < arity; ++i) {
             const int field = offset + setWords + 2 * i;
             const auto id = gpuTlaPayload(value, i);
@@ -5197,19 +5145,14 @@ static void freeSemanticRuntime() {
     gSemanticViewMode = 0;
     const int noView = 0;
     cudaMemcpyToSymbol(dSemanticViewMode, &noView, sizeof(noView));
-    for (size_t i = 0; i < gSemanticVisitedKeyPageHost.size(); i++) {
-        if (gSemanticVisitedKeyPageHost[i]) {
-            cudaFree(gSemanticVisitedKeyPageHost[i]);
-        }
+    if (gSemanticVisitedSlabs.empty()) {
+        for (auto* page : gSemanticVisitedKeyPageHost) if (page) cudaFree(page);
+        for (auto* page : gSemanticVisitedIdPageHost) if (page) cudaFree(page);
+        for (auto* page : gSemanticVisitedDigestPageHost) if (page) cudaFree(page);
+    } else {
+        for (void* slab : gSemanticVisitedSlabs) cudaFree(slab);
     }
-    for (size_t i = 0; i < gSemanticVisitedIdPageHost.size(); i++) {
-        if (gSemanticVisitedIdPageHost[i]) {
-            cudaFree(gSemanticVisitedIdPageHost[i]);
-        }
-    }
-    for (size_t i = 0; i < gSemanticVisitedDigestPageHost.size(); i++) {
-        if (gSemanticVisitedDigestPageHost[i]) cudaFree(gSemanticVisitedDigestPageHost[i]);
-    }
+    gSemanticVisitedSlabs.clear();
     gSemanticVisitedKeyPageHost.clear();
     gSemanticVisitedDigestPageHost.clear();
     gSemanticVisitedIdPageHost.clear();
@@ -5288,6 +5231,31 @@ static void semanticBuildFpTable(unsigned long long polynomial,
     }
 }
 
+template<typename T>
+static cudaError_t semanticAllocateVisitedSlab(std::vector<T*>& pages, size_t firstPage,
+        size_t endPage, size_t pageSize) {
+    const size_t first = firstPage * pageSize;
+    const size_t entries = std::min(endPage * pageSize, (size_t) gGenericHashCapacity) - first;
+    T* slab = NULL;
+    cudaError_t error = semanticVisitedMalloc(&slab, entries * sizeof(T));
+    if (error != cudaSuccess) return error;
+    gSemanticVisitedSlabs.push_back(slab);
+    for (size_t page = firstPage; page < endPage; page++)
+        pages[page] = slab + (page - firstPage) * pageSize;
+    return cudaMemset(slab, 0, entries * sizeof(T));
+}
+
+static void semanticReleaseVisitedSlabs() {
+    for (void* slab : gSemanticVisitedSlabs) cudaFree(slab);
+    gSemanticVisitedSlabs.clear();
+    std::fill(gSemanticVisitedKeyPageHost.begin(), gSemanticVisitedKeyPageHost.end(), nullptr);
+    std::fill(gSemanticVisitedDigestPageHost.begin(), gSemanticVisitedDigestPageHost.end(), nullptr);
+    std::fill(gSemanticVisitedIdPageHost.begin(), gSemanticVisitedIdPageHost.end(), nullptr);
+    // Called before allocating the directory tables and the stable ID.
+    gSemanticVisitedAllocatedBytes = 0;
+    gSemanticVisitedAllocations = 0;
+}
+
 static cudaError_t initializeSemanticRuntime() {
     if (!gSemanticPendingEnabled) return cudaSuccess;
     SemanticVisitedLayout layout;
@@ -5327,7 +5295,34 @@ static cudaError_t initializeSemanticRuntime() {
     gSemanticVisitedKeyPageHost.assign(pageCount, NULL);
     gSemanticVisitedDigestPageHost.assign(hasDigest ? pageCount : 0, NULL);
     gSemanticVisitedIdPageHost.assign(pageCount, NULL);
-    for (int page = 0; page < pageCount && error == cudaSuccess; page++) {
+    // Bound the allocation granularity: do not require a table-sized contiguous block.
+    // The fault-injection ABI exercises the reference allocator's individual requests.
+    const char* coalesce = getenv("TLC_GPU_VISITED_COALESCE");
+    bool coalesced = coalesce && strcmp(coalesce, "1") == 0
+            && pageCount >= 4 && gSemanticVisitedFailAfter < 0;
+    if (coalesced) {
+        const size_t chunkPages = std::max((size_t) 1,
+                std::min((size_t) 32, (size_t) (256U << 20) / (pageSize * sizeof(unsigned long long))));
+        gSemanticVisitedSlabs.reserve(((pageCount + chunkPages - 1) / chunkPages)
+                * (hasDigest ? 3 : 2));
+        for (size_t page = 0; page < (size_t) pageCount && error == cudaSuccess; page += chunkPages) {
+            const size_t end = std::min(page + chunkPages, (size_t) pageCount);
+            error = semanticAllocateVisitedSlab(gSemanticVisitedKeyPageHost, page, end, pageSize);
+            if (error == cudaSuccess && hasDigest)
+                error = semanticAllocateVisitedSlab(gSemanticVisitedDigestPageHost, page, end, pageSize);
+            if (error == cudaSuccess)
+                error = semanticAllocateVisitedSlab(gSemanticVisitedIdPageHost, page, end, pageSize);
+        }
+        if (error != cudaSuccess) {
+            semanticReleaseVisitedSlabs();
+            if (error == cudaErrorMemoryAllocation) {
+                coalesced = false;
+                error = cudaSuccess;
+                fprintf(stderr, "GPU visited allocation: falling back to pages after slab allocation failure\n");
+            }
+        }
+    }
+    for (int page = 0; !coalesced && page < pageCount && error == cudaSuccess; page++) {
         const int first = page * pageSize;
         const int entries = std::min(pageSize,
                 gGenericHashCapacity - first);
@@ -5398,6 +5393,10 @@ static cudaError_t initializeSemanticRuntime() {
     }
     if (error != cudaSuccess) return error;
     if (gSemanticVisitedAllocatedBytes != layout.totalBytes) return cudaErrorInvalidValue;
+    if (coalesce && strcmp(coalesce, "1") == 0)
+        fprintf(stderr, "GPU visited allocation: strategy=%s pages=%d allocations=%d bytes=%zu\n",
+                coalesced ? "coalesced" : "pages", pageCount, gSemanticVisitedAllocations,
+                gSemanticVisitedAllocatedBytes);
 
     unsigned long long fpTable[256];
     semanticBuildFpTable(gSemanticPendingFpPolynomial, fpTable);
@@ -5566,7 +5565,26 @@ static bool genericResidentEnsureProgram(JNIEnv* env,
             (size_t) branchLen * sizeof(long long), cudaMemcpyHostToDevice);
     if (err == cudaSuccess && opLen > 0) err = cudaMemcpy(gGenericResidentOp, hOp,
             (size_t) opLen * sizeof(long long), cudaMemcpyHostToDevice);
-    if (err == cudaSuccess) err = cudaMemcpy(gGenericResidentExprProgram, hExprProgram,
+    const void* uploadProgram = hExprProgram;
+#ifdef TLC_RUST_IR
+    std::vector<long long> plannedProgram;
+    if (err == cudaSuccess && checkedOptionEnabled("TLC_GPU_RUST_IR") && gSemanticPendingEnabled) {
+        plannedProgram.assign(hExprProgram, hExprProgram + exprProgramLen);
+        size_t sites = 0;
+        for (size_t i = 0; i < gSemanticPendingInvariantOrdinals.size(); ++i) {
+            const int index = gSemanticPendingInvariantExprFirst + (int)i;
+            if (index < 0 || index >= exprCount) continue;
+            const long long start = hExprStarts[index];
+            const unsigned len = (unsigned)hExprLens[index];
+            if (start >= 0 && start <= exprProgramLen && len <= exprProgramLen - start) {
+                sites += tlc_plan_pair_members(plannedProgram.data() + start, len);
+            }
+        }
+        uploadProgram = plannedProgram.data();
+        fprintf(stderr, "GPU Rust IR: %zu cached pair-membership sites\n", sites);
+    }
+#endif
+    if (err == cudaSuccess) err = cudaMemcpy(gGenericResidentExprProgram, uploadProgram,
             (size_t) exprProgramLen * sizeof(long long), cudaMemcpyHostToDevice);
     if (err == cudaSuccess) err = cudaMemcpy(gGenericResidentExprStarts, hExprStarts,
             (size_t) exprCount * sizeof(long long), cudaMemcpyHostToDevice);
@@ -7030,6 +7048,9 @@ __device__ int genericCheckedStageExplicitEdge(
         unsigned long long* visited, int hashCapacity, int* overflow,
         int* statusOut, GpuCheckedEdgeControl* edgeControl,
         bool* inserted, InvariantSourceMemo* sourceMemo) {
+#ifdef TLC_VISITED_DIAGNOSTICS
+    atomicAdd(&dVisitedProbeCounters.stagedEdges, 1ULL);
+#endif
     if (edgeControl != NULL
             && sourceOrdinal < edgeControl->sourceCapacity) {
         atomicAdd(edgeControl->sourceSuccessorCounts + sourceOrdinal, 1);
@@ -7047,6 +7068,9 @@ __device__ int genericCheckedStageExplicitEdge(
     int targetProbe = 0;
     int targetId = -1;
     if (resumeProbe) {
+#ifdef TLC_VISITED_DIAGNOSTICS
+        atomicAdd(&dVisitedProbeCounters.targetFingerprints, 1ULL);
+#endif
         targetFp = dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64
                 ? gpuTlaNewLegacyStateFingerprint(heap, nextRoots, varCount)
                 : gpuTlaStateFingerprint(heap, nextRoots, varCount);
@@ -7063,6 +7087,9 @@ __device__ int genericCheckedStageExplicitEdge(
         return -1;
     }
 
+#ifdef TLC_VISITED_DIAGNOSTICS
+    if (!resumeProbe) atomicAdd(&dVisitedProbeCounters.targetFingerprints, 1ULL);
+#endif
     if (!resumeProbe && !checkedStateFingerprint<HasView, HasCalls>(
             heap, nextRoots, varCount, &targetFp, &targetDigest)) {
         atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK,
@@ -7089,6 +7116,9 @@ __device__ int genericCheckedStageExplicitEdge(
         if (edgeControl->cachedSourceIds != NULL) {
             sourceId = edgeControl->cachedSourceIds[sourceOrdinal];
         } else {
+#ifdef TLC_VISITED_DIAGNOSTICS
+            atomicAdd(&dVisitedProbeCounters.sourceFingerprints, 1ULL);
+#endif
             unsigned long long sourceFp = 0ULL;
             unsigned long long sourceDigest = 0ULL;
             if (!checkedStateFingerprint<HasView, HasCalls>(heap, currentRoots, varCount,
@@ -11465,9 +11495,11 @@ genericResidentStepKernel<false><<<(count * tasksPerSource + threads - 1) / thre
 #ifdef TLC_VISITED_DIAGNOSTICS
     VisitedProbeCounters visitedCounters;
     if (cudaMemcpyFromSymbol(&visitedCounters, dVisitedProbeCounters, sizeof(visitedCounters)) == cudaSuccess) {
-        fprintf(stderr, "VISITED_PROBE earlyHits=%llu probes=%llu cas=%llu resumed=%llu resumedPastSlot=%llu\n",
+        fprintf(stderr, "VISITED_PROBE earlyHits=%llu probes=%llu cas=%llu resumed=%llu resumedPastSlot=%llu"
+                " stagedEdges=%llu targetFingerprints=%llu uncachedSourceFingerprints=%llu\n",
                 visitedCounters.earlyHits, visitedCounters.probes, visitedCounters.cas,
-                visitedCounters.resumed, visitedCounters.resumedPastSlot);
+                visitedCounters.resumed, visitedCounters.resumedPastSlot, visitedCounters.stagedEdges,
+                visitedCounters.targetFingerprints, visitedCounters.sourceFingerprints);
     }
 #endif
     gGpuSegmentedDistinctCount += (unsigned long long) acceptedCount;

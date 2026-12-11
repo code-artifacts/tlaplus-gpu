@@ -1,0 +1,21 @@
+bookkeeper
+  base: 0/6 full CUDA; wall=[]; range=—; exits=[150, 150, 150, 255, 255, 255]; TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']]; IR=[[], [], [], [], [], []]
+  off: 0/6 full CUDA; wall=[]; range=—; exits=[150, 150, 150, 255, 255, 255]; TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']]; IR=[[], [], [], [], [], []]
+  on: 0/6 full CUDA; wall=[]; range=—; exits=[150, 150, 150, 255, 255, 255]; TLC=[['00s'], ['00s'], ['00s'], ['00s'], ['00s'], ['00s']]; IR=[[], [], [], [], [], []]
+grid5k
+  base: 0/5 full CUDA; wall=[]; range=—; exits=[150, 150, 150, 10, 10]; TLC=[['00s'], ['00s'], ['00s'], ['01min 34s'], ['01min 37s']]; IR=[[], [], [], [], []]
+  off: 0/3 full CUDA; wall=[]; range=—; exits=[150, 150, 150]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  on: 0/4 full CUDA; wall=[]; range=—; exits=[150, 150, 150, 10]; TLC=[['00s'], ['00s'], ['00s'], ['01min 33s']]; IR=[[], [], [], ['0']]
+CDiningPhilosophers
+  base: 3/3 full CUDA; wall=[1.6079, 1.6058, 1.6025]; range=[1.6025, 1.6079]; exits=[0, 0, 0]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  off: 3/3 full CUDA; wall=[1.6102, 1.6014, 1.6045]; range=[1.6014, 1.6102]; exits=[0, 0, 0]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  on: 3/3 full CUDA; wall=[1.61, 1.6165, 1.6053]; range=[1.6053, 1.6165]; exits=[0, 0, 0]; TLC=[['00s'], ['00s'], ['00s']]; IR=[['0'], ['0'], ['0']]
+  medians={'base': 1.6058, 'off': 1.6045, 'on': 1.61} base/on=0.9974x off/on=0.9966x base time saved=-0.26%
+RAB
+  base: 0/3 full CUDA; wall=[]; range=—; exits=[255, 255, 255]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  off: 0/3 full CUDA; wall=[]; range=—; exits=[255, 255, 255]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  on: 0/3 full CUDA; wall=[]; range=—; exits=[255, 255, 255]; TLC=[['00s'], ['00s'], ['00s']]; IR=[['0'], ['0'], ['0']]
+Bakery
+  base: 0/3 full CUDA; wall=[]; range=—; exits=[255, 255, 255]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  off: 0/3 full CUDA; wall=[]; range=—; exits=[255, 255, 255]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]
+  on: 0/3 full CUDA; wall=[]; range=—; exits=[255, 255, 255]; TLC=[['00s'], ['00s'], ['00s']]; IR=[[], [], []]

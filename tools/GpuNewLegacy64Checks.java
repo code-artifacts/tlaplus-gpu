@@ -3,85 +3,105 @@ package tlc2.tool.gpu;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 import tlc2.tool.TLCState;
 import tlc2.tool.impl.FastTool;
 import tlc2.util.FP64;
+import tlc2.value.impl.FcnRcdValue;
+import tlc2.value.impl.IntValue;
+import tlc2.value.impl.IntervalValue;
+import tlc2.value.impl.SetEnumValue;
+import tlc2.value.impl.Value;
 
 /** Independent host arithmetic and GPU identity regressions for the new merge. */
 public final class GpuNewLegacy64Checks {
-    // Each row contains the original collision key and both prototype keys.
-    private static final String[][] WITNESS_KEYS = {
-        {"LegacyWitness", "c64d92f7ff0eceeb", "25a95949bb383498", "06f1a71349a304dc"},
-        {"FunctionWitness", "3b7fde8e4dcbb316", "f970ab4cd6a4fb3f", "18995dec2a442a11"},
-        {"RecordWitness", "90999dde5392be01", "205b96c906be3273", "5b3e622722b8936f"},
-        {"SetWitness", "9b9070f0e4b18722", "28e9676a7b0763d4", "2dbee98d0751901b"},
-        {"LayoutWitness", "3f2c85e2cfa5ef2a", "32780c222500987b", "650322bda601fb15"},
-        {"NestedWitness", "2bb5e97134eb992e", "c11f772ff8cc1b2e", "0f443c76533fc3e9"},
-        {"LegacyStateMerge", "36cbf108ca0d4639", "1b7c2408ede9998b", "f97bb94417ebb13b"}
-    };
+    private static final Map<String, String> LEGACY_KEYS = Map.of(
+            "LegacyWitness", "c64d92f7ff0eceeb", "FunctionWitness", "3b7fde8e4dcbb316",
+            "RecordWitness", "90999dde5392be01", "SetWitness", "9b9070f0e4b18722",
+            "LayoutWitness", "3f2c85e2cfa5ef2a", "NestedWitness", "2bb5e97134eb992e",
+            "LegacyStateMerge", "36cbf108ca0d4639");
 
     private static long step(final long previous, final long word) {
         return GpuLegacy64Checks.mix(previous + word);
     }
 
-    private static long valueHash(final long[] heap, final int root) {
-        final long header = heap[root];
-        final int tag = CheckedValueEncoder.tagOf(header);
-        final int count = CheckedValueEncoder.arityOf(header);
-        final long seed = GpuLegacy64Checks.mix(header ^ GpuLegacy64Checks.GOLD ^ (tag * 0x100000001b3L));
-        switch (tag) {
-        case CheckedValueEncoder.TAG_TUPLE: {
-            long value = seed;
-            for (int i = 0; i < count; ++i) {
-                value = step(value, valueHash(heap, (int) heap[root + 1 + i]));
-            }
-            return value;
+    private static long seed(final int tag, final int count) {
+        return GpuLegacy64Checks.mix(GpuLegacy64Checks.GOLD ^ (tag * 0x100000001b3L)
+                ^ ((long) tag << 56) ^ ((long) count << 32));
+    }
+
+    private static long intervalHash(final long low, final long high) {
+        if (high < low) return containerHash(CheckedValueEncoder.TAG_SET_ENUM, List.of());
+        return step(step(seed(CheckedValueEncoder.TAG_INTERVAL, 0), low), high);
+    }
+
+    private static long containerHash(final int tag, final List<Long> items) {
+        long left = 0, right = 0;
+        for (long item : items) {
+            left += step(0x13198a2e03707344L, item);
+            right += step(0xa4093822299f31d0L, item);
         }
-        case CheckedValueEncoder.TAG_FCN_RCD:
-            if (CheckedValueEncoder.auxOf(header) == CheckedValueEncoder.FCN_DOMAIN_INTERVAL) {
-                long value = step(step(seed, heap[root + 1]), heap[root + 2]);
-                for (int i = 0; i < count; ++i) {
-                    value = step(value, valueHash(heap, (int) heap[root + 3 + i]));
+        return step(step(seed(tag, items.size()), left), right);
+    }
+
+    // Work on decoded TLC values. Sets use TLC equality and functions use TLC's
+    // conversion to a mapping. The oracle has no GPU bitmap or probe table.
+    private static long valueHash(final Value value) {
+        if (value instanceof IntervalValue) {
+            final IntervalValue interval = (IntervalValue) value;
+            return intervalHash(interval.low, interval.high);
+        }
+        if (value instanceof SetEnumValue) {
+            final SetEnumValue set = (SetEnumValue) value;
+            final List<Value> distinct = new ArrayList<>();
+            for (int i = 0; i < set.elems.size(); ++i) {
+                final Value member = set.elems.elementAt(i);
+                if (distinct.stream().noneMatch(prior -> equal(member, prior))) distinct.add(member);
+            }
+            if (distinct.isEmpty()) return intervalHash(0, -1);
+            if (distinct.stream().allMatch(IntValue.class::isInstance)) {
+                final var integers = distinct.stream().mapToInt(v -> ((IntValue) v).val).summaryStatistics();
+                if (integers.getCount() == (long) integers.getMax() - integers.getMin() + 1) {
+                    return intervalHash(integers.getMin(), integers.getMax());
                 }
-                return value;
             }
-            return unorderedHash(heap, root, tag, count, seed);
-        case CheckedValueEncoder.TAG_RECORD:
-        case CheckedValueEncoder.TAG_SET_ENUM:
-            return unorderedHash(heap, root, tag, count, seed);
-        default:
-            return GpuLegacy64Checks.hash(heap, root);
+            final List<Long> items = new ArrayList<>();
+            for (Value member : distinct) items.add(valueHash(member));
+            return containerHash(CheckedValueEncoder.TAG_SET_ENUM, items);
         }
+        final Value mapping = value.toFcnRcd();
+        if (mapping instanceof FcnRcdValue) {
+            final FcnRcdValue function = (FcnRcdValue) mapping;
+            final List<Long> items = new ArrayList<>();
+            for (int i = 0; i < function.values.length; ++i) {
+                final Value key = function.intv == null ? function.domain[i] : IntValue.gen(function.intv.low + i);
+                items.add(step(step(0x243f6a8885a308d3L, valueHash(key)), valueHash(function.values[i])));
+            }
+            return containerHash(CheckedValueEncoder.TAG_FCN_RCD, items);
+        }
+        final var encoded = CheckedValueEncoder.encodeSemanticValue(value);
+        return GpuLegacy64Checks.hash(encoded.heap, encoded.root);
     }
 
-    private static long unorderedHash(final long[] heap, final int root, final int tag,
-            final int count, final long seed) {
-        long sum1 = 0;
-        long sum2 = 0;
-        for (int i = 0; i < count; ++i) {
-            final long first = heap[root + 1 + i];
-            final long item;
-            if (tag == CheckedValueEncoder.TAG_SET_ENUM) {
-                item = valueHash(heap, (int) first);
-            } else {
-                final long key = tag == CheckedValueEncoder.TAG_RECORD ? first : valueHash(heap, (int) first);
-                final long value = valueHash(heap, (int) heap[root + 1 + count + i]);
-                item = step(step(0x243f6a8885a308d3L, key), value);
-            }
-            sum1 += step(0x13198a2e03707344L, item);
-            sum2 += step(0xa4093822299f31d0L, item);
-        }
-        return step(step(seed, sum1), sum2);
+    private static boolean equal(final Value left, final Value right) {
+        final Value leftMapping = left.toFcnRcd();
+        final Value rightMapping = right.toFcnRcd();
+        if (leftMapping != null && rightMapping != null) return leftMapping.equals(rightMapping);
+        if (left instanceof IntervalValue && right instanceof SetEnumValue) return left.equals(right);
+        if (left instanceof SetEnumValue && right instanceof IntervalValue) return right.equals(left);
+        if (left.getClass() != right.getClass()) return false;
+        return left.equals(right);
     }
 
-    private static long stateHash(final long[] heap, final long[] roots) {
-        long hash = 0x6a09e667f3bcc909L ^ roots.length;
-        for (long root : roots) {
-            hash = step(hash, valueHash(heap, (int) root));
+    private static long stateHash(final TLCState state) {
+        long hash = 0x6a09e667f3bcc909L ^ state.getVars().length;
+        for (var variable : state.getVars()) {
+            hash = step(hash, valueHash((Value) state.lookup(variable.getName())));
         }
         return hash;
     }
@@ -162,17 +182,15 @@ public final class GpuNewLegacy64Checks {
 
     private static void witness(final String name, final TLCState first, final TLCState second) {
         final boolean changed = GpuCheckedIdentity.configured() == GpuCheckedIdentity.NEW_LEGACY64;
-        final String[] expected = Arrays.stream(WITNESS_KEYS).filter(row -> name.equals(row[0])).findFirst().orElseThrow();
         final long[] keys = new long[2];
         int index = 0;
         for (TLCState state : new TLCState[] {first, second}) {
             final var encoded = CheckedValueEncoder.encodeSemanticState(state);
             final long[] roots = Arrays.stream(encoded.roots).asLongStream().toArray();
-            final long oracle = stateHash(encoded.heap, roots);
+            final long oracle = stateHash(state);
             final long legacy = GpuLegacy64Checks.stateHash(encoded.heap, roots);
             keys[index] = deviceKey(encoded.heap, roots);
-            require(legacy == Long.parseUnsignedLong(expected[1], 16), "old host key");
-            require(oracle == Long.parseUnsignedLong(expected[index + 2], 16), "original prototype");
+            require(legacy == Long.parseUnsignedLong(LEGACY_KEYS.get(name), 16), "old host key");
             require(keys[index] == (changed ? oracle : legacy), "GPU oracle");
             System.out.printf("%s state=%d old=%016x oracle=%016x gpu=%016x%n",
                     name, index + 1, legacy, oracle, keys[index]);
@@ -184,7 +202,7 @@ public final class GpuNewLegacy64Checks {
         System.out.println("PASS " + name + " IDs " + Arrays.toString(visited));
     }
 
-    private static void representations() {
+    private static void representations(final TLCState initial) {
         final var fixtures = new GpuLegacy64Checks.Fixtures();
         final var heapBuilder = fixtures.h;
         final int one = heapBuilder.object(2, 0, 1);
@@ -197,26 +215,113 @@ public final class GpuNewLegacy64Checks {
                 fixtures.roots.get("nested")));
         final long string = CheckedValueEncoder.registerSemanticString("gpu string");
         fixtures.root("string", heapBuilder.object(9, 0, string, string));
-        fixtures.root("model-value", heapBuilder.object(3, 0, string, 3, 0));
+        final int two = heapBuilder.object(2, 0, 2);
+        final int three = heapBuilder.object(2, 0, 3);
+        fixtures.root("empty-interval2", heapBuilder.object(8, 0, 0, 3, 2));
+        fixtures.root("singleton2", heapBuilder.object(5, 1, 0, two));
+        fixtures.root("interval22", heapBuilder.object(8, 0, 0, 2, 2));
+        fixtures.root("large-interval", heapBuilder.object(8, 0, 0, 1, 1000000));
+        fixtures.root("interval13", heapBuilder.object(8, 0, 0, 1, 3));
+        fixtures.root("set312", heapBuilder.object(5, 3, 0, three, one, two));
+        fixtures.root("set13", heapBuilder.object(5, 2, CheckedValueEncoder.SET_UNIQUE, one, three));
+        fixtures.root("set113", heapBuilder.object(5, 3, 0, one, one, three));
+        fixtures.root("fcn-interval3", heapBuilder.object(6, 2, 1, 3, 4, one, two));
+        fixtures.root("fcn-explicit3", heapBuilder.object(6, 2, 0, three, heapBuilder.object(2, 0, 4), one, two));
+        fixtures.root("fcn-nested-key", heapBuilder.object(6, 1, 0, fixtures.roots.get("tuple"), one));
+        fixtures.root("fcn-nested-key2", heapBuilder.object(6, 1, 0, fixtures.roots.get("fcn-explicit"), one));
+        fixtures.root("tuple-nested", heapBuilder.object(4, 1, 0, fixtures.roots.get("interval12")));
+        fixtures.root("tuple-nested2", heapBuilder.object(4, 1, 0, fixtures.roots.get("set112")));
+
+        fixtures.root("only-tuple", heapBuilder.object(5, 1, 0, fixtures.roots.get("tuple")));
+        fixtures.root("only-function", heapBuilder.object(5, 1, 0, fixtures.roots.get("fcn-interval")));
+        fixtures.root("tuple-and-function", heapBuilder.object(5, 2, 0,
+                fixtures.roots.get("fcn-interval"), fixtures.roots.get("tuple")));
+        fixtures.root("empty-set-members", heapBuilder.object(5, 3, 0,
+                fixtures.roots.get("empty-set"), fixtures.roots.get("empty-interval"), fixtures.roots.get("empty-interval2")));
+        fixtures.root("empty-set-member", heapBuilder.object(5, 1, 0, fixtures.roots.get("empty-set")));
+        fixtures.root("empty-map-members", heapBuilder.object(5, 4, 0,
+                fixtures.roots.get("empty-function"), fixtures.roots.get("empty-interval-function"),
+                fixtures.roots.get("empty-tuple"), fixtures.roots.get("empty-record")));
+        fixtures.root("empty-map-member", heapBuilder.object(5, 1, 0, fixtures.roots.get("empty-function")));
+
+        final int collisionA = heapBuilder.object(2, 0, 41256);
+        final int collisionB = heapBuilder.object(2, 0, 68510);
+        fixtures.root("collision-distinct", heapBuilder.object(5, 2, 0, collisionA, collisionB));
+        fixtures.root("collision-repeated", heapBuilder.object(5, 3, 0, collisionA, collisionB, collisionB));
+        fixtures.root("collision-single", heapBuilder.object(5, 1, 0, collisionA));
+        final long[] dense = new long[320];
+        for (int i = 0; i < dense.length; i++) dense[i] = heapBuilder.object(2, 0, 319 - i);
+        fixtures.root("large-set", heapBuilder.object(5, dense.length + 1, 0,
+                java.util.stream.LongStream.concat(Arrays.stream(dense), java.util.stream.LongStream.of(dense[0])).toArray()));
+        fixtures.root("large-set-range", heapBuilder.object(8, 0, 0, 0, 319));
+        fixtures.root("large-set-nested", heapBuilder.object(5, 2, 0,
+                fixtures.roots.get("large-set"), fixtures.roots.get("large-set-range")));
+        fixtures.root("large-set-single", heapBuilder.object(5, 1, 0, fixtures.roots.get("large-set-range")));
+        fixtures.root("repeated-tuple", heapBuilder.object(4, 2, 0, two, two));
+        fixtures.root("repeated-interval-function", heapBuilder.object(6, 2, 1, 1, 2, two, two));
+        fixtures.root("repeated-explicit-function", heapBuilder.object(6, 2, 0, one, two, two, two));
+
+        for (int size : new int[] {64, 65}) {
+            final long[] offsets = new long[size + 1];
+            for (int i = 0; i < size; i++) offsets[i] = heapBuilder.object(2, 0, 4 - i);
+            offsets[size] = offsets[0];
+            fixtures.root("span-" + size, heapBuilder.object(5, offsets.length, 0, offsets));
+            fixtures.root("range-" + size, heapBuilder.object(8, 0, 0, 5 - size, 4));
+            fixtures.equal("span-" + size, "range-" + size);
+        }
+        final int min = fixtures.roots.get("int-min"), max = fixtures.roots.get("int-max");
+        fixtures.root("extreme-set", heapBuilder.object(5, 3, 0, min, max, max));
+        fixtures.root("extreme-set2", heapBuilder.object(5, 2, 0, max, min));
+        fixtures.root("extreme-range", heapBuilder.object(8, 0, 0, Integer.MIN_VALUE, Integer.MAX_VALUE));
+
+        for (String[] pair : new String[][] {
+            {"empty-set", "empty-interval2"}, {"singleton2", "interval22"}, {"interval13", "set312"},
+            {"set13", "set113"}, {"fcn-interval3", "fcn-explicit3"}, {"fcn-nested-key", "fcn-nested-key2"},
+            {"tuple-nested", "tuple-nested2"}, {"only-tuple", "only-function"}, {"only-tuple", "tuple-and-function"},
+            {"empty-set-members", "empty-set-member"}, {"empty-map-members", "empty-map-member"},
+            {"empty-tuple", "empty-record"}, {"empty-function", "empty-interval-function"},
+            {"empty-tuple", "empty-function"}, {"collision-distinct", "collision-repeated"},
+            {"large-set", "large-set-range"}, {"large-set-nested", "large-set-single"}, {"extreme-set", "extreme-set2"},
+            {"repeated-tuple", "repeated-interval-function"}, {"repeated-tuple", "repeated-explicit-function"}
+        }) fixtures.equal(pair[0], pair[1]);
+
         final long[] heap = heapBuilder.array();
         final long[] roots = fixtures.roots.values().stream().mapToLong(Integer::longValue).toArray();
         final long[] wide = GPUCheckedKernel.semanticValidationIdentity(heap, roots, 1, false);
         require(Arrays.equals(wide, GPUCheckedKernel.semanticValidationIdentity(heap, roots, 1, true)),
                 "fixture root widths");
+        final var template = CheckedValueEncoder.encodeSemanticState(initial);
+        final var variable = initial.getVars()[0].getName();
+        final Map<String, Value> values = new LinkedHashMap<>();
         final Map<String, Long> hashes = new LinkedHashMap<>();
         int index = 0;
+        require((int) GpuLegacy64Checks.hash(heap, collisionA) == (int) GpuLegacy64Checks.hash(heap, collisionB),
+                "equal 32-bit signatures in the set probe table");
         for (var entry : fixtures.roots.entrySet()) {
-            final long expected = stateHash(heap, new long[] {entry.getValue()});
-            require(wide[index] == expected && wide[index + 1] == 0, entry.getKey());
+            final TLCState state = CheckedValueEncoder.decodeSemanticState(template, heap,
+                    new int[] {entry.getValue()}, 0, 1);
+            final long expected = stateHash(state);
+            require(wide[index] == expected && wide[index + 1] == 0,
+                    String.format("%s GPU=%016x host=%016x", entry.getKey(), wide[index], expected));
             hashes.put(entry.getKey(), expected);
+            values.put(entry.getKey(), (Value) state.lookup(variable));
             index += 2;
         }
-        for (String[] pair : new String[][] {{"set12", "set21"}, {"record", "record-reordered"},
-                {"fcn-explicit", "fcn-reordered"}}) {
+        for (String[] pair : fixtures.equal) {
             final long a = hashes.get(pair[0]), b = hashes.get(pair[1]);
+            require(equal(values.get(pair[0]), values.get(pair[1])), "TLC equality " + Arrays.toString(pair));
             final int[] visited = ids(a, b);
             require(a == b && visited[0] == visited[1], Arrays.toString(pair));
         }
+        for (String[] pair : new String[][] {
+            {"set113", "interval13"}, {"collision-distinct", "collision-single"},
+            {"empty-set", "empty-function"}, {"extreme-set", "extreme-range"}
+        }) {
+            final long a = hashes.get(pair[0]), b = hashes.get(pair[1]);
+            final int[] visited = ids(a, b);
+            require(a != b && visited[0] != visited[1], Arrays.toString(pair));
+        }
+        System.out.printf("PASS %d TLC-equal pairs with identical GPU keys and IDs%n", fixtures.equal.size());
 
         final long first = 0L;
         long second = 1L;
@@ -240,6 +345,41 @@ public final class GpuNewLegacy64Checks {
                 hashes.size());
     }
 
+    private static void booleanWitnesses() {
+        final var heap = new GpuLegacy64Checks.Heap();
+        final int no = heap.object(1, 0, 0), yes = heap.object(1, 0, 1);
+        final String[] tuples = {
+            "000000000000000000000000000000000000000000000000000000000000",
+            "010011110110001101111101101110100001001000000011100110001011",
+        };
+        final int[] roots = new int[4];
+        for (int i = 0; i < 2; ++i) {
+            final long[] values = tuples[i].chars().mapToLong(bit -> bit == '1' ? yes : no).toArray();
+            roots[i] = heap.object(4, values.length, 0, values);
+        }
+        for (int i = 0; i < 2; ++i) {
+            final long[] payload = new long[67];
+            payload[0] = 1;
+            payload[1] = 65;
+            final long mask = i == 0 ? 0 : 0xbac510cf69691192L;
+            for (int j = 0; j < 65; ++j) payload[2 + j] = j < 64 && ((mask >>> j) & 1L) != 0 ? yes : no;
+            roots[2 + i] = heap.object(6, 65, 1, payload);
+        }
+        final long[] words = heap.array();
+        final long[] expectedLegacy = {0xb96751662bb65d13L, 0xef188e9fb2e996edL};
+        for (int i = 0; i < roots.length; i += 2) {
+            require(GpuLegacy64Checks.stateHash(words, roots[i]) == expectedLegacy[i / 2]
+                    && GpuLegacy64Checks.stateHash(words, roots[i + 1]) == expectedLegacy[i / 2],
+                    "original boolean collision witness");
+            final long left = deviceKey(words, new long[] {roots[i]});
+            final long right = deviceKey(words, new long[] {roots[i + 1]});
+            final int[] visited = ids(left, right, left, right);
+            require(left != right && visited[0] != visited[1]
+                    && visited[0] == visited[2] && visited[1] == visited[3], "boolean witness IDs");
+            System.out.printf("PASS boolean witness %016x -> %016x / %016x%n", expectedLegacy[i / 2], left, right);
+        }
+    }
+
     public static void main(final String[] args) throws IOException {
         if (args.length == 0) {
             FP64.Init(80);
@@ -254,7 +394,8 @@ public final class GpuNewLegacy64Checks {
             final long[] layout = GPUCheckedKernel.semanticVisitedLayout(1);
             require(layout[2] == 4 && layout[3] == 2 && layout[10] == 0 && layout[15] == 0,
                     "new visited must have one key and no digest plane");
-            representations();
+            booleanWitnesses();
+            representations(tool.getInitStates().first());
         } else {
             final Path spec = Path.of(args[0]).toAbsolutePath();
             final String name = spec.getFileName().toString().replace(".tla", "");

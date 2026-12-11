@@ -1,0 +1,8 @@
+water-jug	tlatools/org.lamport.tlatools/test-model/DieHard.tla	tlatools/org.lamport.tlatools/test-model/DieHard.cfg
+peterson	tlatools/org.lamport.tlatools/test-model/pcal/Peterson.tla	tlatools/org.lamport.tlatools/test-model/pcal/Peterson.cfg
+procedure-call	tlatools/org.lamport.tlatools/test-model/pcal/TestReplace.tla	tlatools/org.lamport.tlatools/test-model/pcal/TestReplace.cfg
+nested-procedure	tlatools/org.lamport.tlatools/test-model/pcal/SubSub.tla	tlatools/org.lamport.tlatools/test-model/pcal/SubSub.cfg
+synchronous-consensus	tlatools/org.lamport.tlatools/test-model/pcal/SyncCons.tla	tlatools/org.lamport.tlatools/test-model/pcal/SyncCons.cfg
+gcd	tlatools/org.lamport.tlatools/test-model/DepthFirstTerminate.tla	tlatools/org.lamport.tlatools/test-model/DepthFirstTerminate.cfg
+assignment	tlatools/org.lamport.tlatools/test-model/AssignmentNext.tla	tlatools/org.lamport.tlatools/test-model/AssignmentNext.cfg
+branch-enumeration	tlatools/org.lamport.tlatools/test-model/MinimalSetOfNextStates.tla	tlatools/org.lamport.tlatools/test-model/MinimalSetOfNextStates.cfg

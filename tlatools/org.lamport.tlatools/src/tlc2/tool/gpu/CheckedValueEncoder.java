@@ -40,6 +40,7 @@ public final class CheckedValueEncoder {
 
     public static final int FCN_DOMAIN_EXPLICIT = 0;
     public static final int FCN_DOMAIN_INTERVAL = 1;
+    static final int SET_UNIQUE = 1;
 
     // Store the canonical token once during registration. GPU-produced records
     // reuse it while decoding; decoded values themselves remain state-local.
@@ -851,7 +852,7 @@ public final class CheckedValueEncoder {
                 throw unsupportedSemanticValue(set);
             }
             final int size = set.elems.size();
-            final int off = reserve(TAG_SET_ENUM, size, 0L, size);
+            final int off = reserve(TAG_SET_ENUM, size, set.isNormalized() ? SET_UNIQUE : 0, size);
             seen.put(set, off);
             final ValueVec elems = set.elems;
             for (int i = 0; i < size; i++) {

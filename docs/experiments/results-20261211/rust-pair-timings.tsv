@@ -1,0 +1,6 @@
+group	wall_seconds	TLC_time
+candidate-on-1	141.89	02min 21s
+package-1	162.66	02min 41s
+candidate-off-1	169.30	02min 48s
+candidate-on-2	139.94	02min 19s
+package-2	161.83	02min 41s

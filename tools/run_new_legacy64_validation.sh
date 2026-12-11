@@ -122,6 +122,18 @@ compare_layers() {
     done
 }
 
+equal_set="$models/EqualSetRepresentations"
+run_case EqualSet-cpu 0 "$equal_set.tla" "$equal_set.cfg" -Dtlc2.TLCGlobals.useGPU=false
+for resume in false true; do
+    run_case "EqualSet-resume-$resume" 0 "$equal_set.tla" "$equal_set.cfg" "${gpu[@]}" \
+        -Dtlc.gpu.checked.identity=new-legacy64 "-Dtlc.gpu.checked.visited.resume=$resume"
+    compare_layers "$out/EqualSet-cpu/layers" "$out/EqualSet-resume-$resume/layers"
+done
+for arm in cpu resume-false resume-true; do
+    grep -Fq '2 states generated, 1 distinct states found, 0 states left on queue.' "$out/EqualSet-$arm/run.log"
+done
+printf 'PASS equal interval and enum set with and without resumable probing\n'
+
 probe="$models/VisitedProbe.tla"
 for scenario in InitialInvariant SuccessorInvariant Deadlock VisitedAction VisitedLiveness VisitedLivenessViolation; do
     case "$scenario" in

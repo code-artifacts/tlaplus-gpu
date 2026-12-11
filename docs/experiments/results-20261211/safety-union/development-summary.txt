@@ -1,0 +1,30 @@
+rm7
+  base: 5/5 full CUDA; wall=[1.7913, 1.7937, 1.7878, 1.7914, 1.7923]; range=[1.7878, 1.7937]; exits=[0, 0, 0, 0, 0]; TLC=[['01s'], ['01s'], ['01s'], ['01s'], ['01s']]; IR=[[], [], [], [], []]
+  off: 5/5 full CUDA; wall=[1.7844, 1.7897, 1.7899, 1.793, 1.7845]; range=[1.7844, 1.7930]; exits=[0, 0, 0, 0, 0]; TLC=[['01s'], ['01s'], ['01s'], ['01s'], ['01s']]; IR=[[], [], [], [], []]
+  on: 5/5 full CUDA; wall=[1.7884, 1.785, 1.779, 1.7841, 1.787]; range=[1.7790, 1.7884]; exits=[0, 0, 0, 0, 0]; TLC=[['01s'], ['01s'], ['01s'], ['01s'], ['01s']]; IR=[['16'], ['16'], ['16'], ['16'], ['16']]
+  medians={'base': 1.7914, 'off': 1.7897, 'on': 1.785} base/on=1.0036x off/on=1.0026x base time saved=0.36%
+slush-medium
+  base: 5/5 full CUDA; wall=[16.7001, 16.7028, 16.8544, 16.9415, 16.8034]; range=[16.7001, 16.9415]; exits=[0, 0, 0, 0, 0]; TLC=[['15s'], ['15s'], ['16s'], ['16s'], ['16s']]; IR=[[], [], [], [], []]
+  off: 5/5 full CUDA; wall=[16.2832, 16.7222, 16.6728, 16.4233, 16.5272]; range=[16.2832, 16.7222]; exits=[0, 0, 0, 0, 0]; TLC=[['15s'], ['15s'], ['15s'], ['15s'], ['15s']]; IR=[[], [], [], [], []]
+  on: 5/5 full CUDA; wall=[16.2478, 16.4748, 16.619, 16.5762, 16.2537]; range=[16.2478, 16.6190]; exits=[0, 0, 0, 0, 0]; TLC=[['15s'], ['15s'], ['15s'], ['15s'], ['15s']]; IR=[['6'], ['6'], ['6'], ['6'], ['6']]
+  medians={'base': 16.8034, 'off': 16.5272, 'on': 16.4748} base/on=1.0199x off/on=1.0032x base time saved=1.96%
+rm10
+  base: 3/4 full CUDA; wall=[63.8453, 63.8691, 63.404]; range=[63.4040, 63.8691]; exits=[255, 0, 0, 0]; TLC=[['00s'], ['01min 02s'], ['01min 02s'], ['01min 02s']]; IR=[[], [], [], []]
+  off: 3/3 full CUDA; wall=[61.8292, 61.8145, 62.2099]; range=[61.8145, 62.2099]; exits=[0, 0, 0]; TLC=[['01min 00s'], ['01min 00s'], ['01min 01s']]; IR=[[], [], []]
+  on: 3/3 full CUDA; wall=[61.1098, 61.5792, 61.1632]; range=[61.1098, 61.5792]; exits=[0, 0, 0]; TLC=[['01min 00s'], ['01min 00s'], ['01min 00s']]; IR=[['22'], ['22'], ['22']]
+  medians={'base': 63.8453, 'off': 61.8292, 'on': 61.1632} base/on=1.0439x off/on=1.0109x base time saved=4.20%
+mcpaxos
+  base: 3/3 full CUDA; wall=[141.0459, 141.2653, 139.9118]; range=[139.9118, 141.2653]; exits=[0, 0, 0]; TLC=[['02min 20s'], ['02min 20s'], ['02min 19s']]; IR=[[], [], []]
+  off: 3/3 full CUDA; wall=[136.7005, 137.2706, 138.9084]; range=[136.7005, 138.9084]; exits=[0, 0, 0]; TLC=[['02min 15s'], ['02min 16s'], ['02min 18s']]; IR=[[], [], []]
+  on: 3/3 full CUDA; wall=[138.2164, 136.389, 137.8196]; range=[136.3890, 138.2164]; exits=[0, 0, 0]; TLC=[['02min 17s'], ['02min 15s'], ['02min 17s']]; IR=[['58'], ['58'], ['58']]
+  medians={'base': 141.0459, 'off': 137.2706, 'on': 137.8196} base/on=1.0234x off/on=0.9960x base time saved=2.29%
+rm11
+  base: 3/3 full CUDA; wall=[408.7327, 413.89, 420.1696]; range=[408.7327, 420.1696]; exits=[0, 0, 0]; TLC=[['06min 46s'], ['06min 51s'], ['06min 58s']]; IR=[[], [], []]
+  off: 3/3 full CUDA; wall=[412.5671, 400.0385, 441.7831]; range=[400.0385, 441.7831]; exits=[0, 0, 0]; TLC=[['06min 50s'], ['06min 37s'], ['07min 19s']]; IR=[[], [], []]
+  on: 3/3 full CUDA; wall=[401.8126, 393.5846, 442.5117]; range=[393.5846, 442.5117]; exits=[0, 0, 0]; TLC=[['06min 39s'], ['06min 31s'], ['07min 20s']]; IR=[['24'], ['24'], ['24']]
+  medians={'base': 413.89, 'off': 412.5671, 'on': 401.8126} base/on=1.0301x off/on=1.0268x base time saved=2.92%
+slush-large
+  base: 1/1 full CUDA; wall=[1069.0114]; range=[1069.0114, 1069.0114]; exits=[0]; TLC=[['17min 47s']]; IR=[[]]
+  off: 0/0 full CUDA; wall=[]; range=—; exits=[]; TLC=[]; IR=[]
+  on: 0/0 full CUDA; wall=[]; range=—; exits=[]; TLC=[]; IR=[]
+  incomplete comparison; 1 signatures across completed arms

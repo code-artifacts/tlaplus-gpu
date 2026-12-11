@@ -1,0 +1,38 @@
+Logs /home/ubuntu/tlaplus-gpu/states/new-legacy64-canonical.qlsOYFut/validation-final
+LegacyWitness cpu exit=12
+LegacyWitness legacy64 exit=0
+LegacyWitness new-legacy64 exit=255
+FunctionWitness cpu exit=12
+FunctionWitness legacy64 exit=0
+FunctionWitness new-legacy64 exit=255
+RecordWitness cpu exit=12
+RecordWitness legacy64 exit=0
+RecordWitness new-legacy64 exit=255
+SetWitness cpu exit=12
+SetWitness legacy64 exit=0
+SetWitness new-legacy64 exit=255
+LayoutWitness cpu exit=12
+LayoutWitness legacy64 exit=0
+LayoutWitness new-legacy64 exit=255
+NestedWitness cpu exit=12
+NestedWitness legacy64 exit=0
+NestedWitness new-legacy64 exit=255
+LegacyStateMerge cpu exit=12
+LegacyStateMerge legacy64 exit=0
+LegacyStateMerge new-legacy64 exit=255
+RecordValueWitness cpu exit=12
+RecordValueWitness legacy64 exit=0
+RecordValueWitness new-legacy64 exit=255
+PASS equal interval and enum set with and without resumable probing
+PASS InitialInvariant with and without resumable probing
+PASS SuccessorInvariant with and without resumable probing
+PASS Deadlock with and without resumable probing
+PASS VisitedAction with and without resumable probing
+PASS VisitedLiveness with and without resumable probing
+PASS VisitedLivenessViolation with and without resumable probing
+PASS visited capacity exhaustion
+PASS RM7 legacy64 matches CPU state values on every layer
+PASS RM7 new-legacy64 matches CPU state values on every layer
+PASS RM7 normalized64 matches CPU state values on every layer
+PASS RM7 fp64-digest matches CPU state values on every layer
+PASS retired GPU identity rejected by TLC

@@ -113,17 +113,25 @@ ID per visited slot. The retired standalone FP64 option and native identity
 number 3 are rejected. TLC's CPU fingerprint and the `fp64-digest` mode remain
 available.
 
-It folds tuple elements and state variables in order with `mix64(hash + word)`.
-Interval-domain functions fold their lower and upper bounds followed by their
-values in index order. Explicit-domain functions and records mix each key
-and value in two steps. They then use the same two commutative sums as sets.
-The previous representation-dependent identity rules still apply. Different
-states can share the resulting fingerprint.
+It uses the same endpoint hash for an integer interval and an enumerated set
+of those consecutive integers. All empty sets share one hash. Other sets
+fold their distinct member hashes into two commutative sums. The set walker
+can skip duplicate detection when the heap header certifies uniqueness.
+It uses a bitmap for narrow integer spans and an open-addressed table with
+value checks for general sets.
+
+Tuples, functions, and records fold the same key-to-value mapping regardless
+of their layout. The rule applies recursively to keys, mapped values, and set
+members. State variables are folded in order with `mix64(hash + word)`.
+Unequal states can still share a 64-bit key.
 
 `tools/run_new_legacy64_validation.sh` checks the independent host oracle,
 device identity, state IDs and decoded counterexamples. On an L20,
-`tools/run_new_legacy64_benchmark.sh` compares both legacy identities on
-TwoPhase P11 and MCPaxos using the same JAR and CUDA library.
+`tools/run_new_legacy64_benchmark.sh` runs TwoPhase P11 and MCPaxos.
+Pass the baseline library directory, output directory, and candidate library
+directory to compare two builds in mode 4. The optional fourth argument is
+the number of timed pairs. `tools/run_new_legacy64_microbenchmark.py` compares
+the validation kernel on the same pair of builds using Nsight Systems.
 
 ### Layer commit and liveness
 
