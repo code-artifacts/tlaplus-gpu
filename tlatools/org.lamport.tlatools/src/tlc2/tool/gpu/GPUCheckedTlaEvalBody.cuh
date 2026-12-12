@@ -600,11 +600,18 @@
                 int elems[512];
                 for (int i = (int) operand - 1; i >= 0; i--) {
                     if (!gpuTlaPop(stack, &sp, &a)) return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
-                    if (a.kind != 0) return GPU_TLA_IR_STATUS_TYPE_ERROR;
+                    if (a.kind != 0) {
+                        if (dSemanticIdentityMode != GPU_IDENTITY_NEW_LEGACY64) return GPU_TLA_IR_STATUS_TYPE_ERROR;
+                        const int status = gpuTlaMaterializeSlot(&a, heap, heapTop, heapWords);
+                        if (status != GPU_TLA_IR_STATUS_OK) return status;
+                    }
                     elems[i] = a.ref.offset;
                 }
                 GpuTlaValueRef ref;
-                if (!gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, (int) operand, &ref)) return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                if (!gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, (int) operand, &ref,
+                        GpuTlaSetConstruction::Literal)) {
+                    return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                }
                 if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(ref.heap, ref.offset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
             }
             pc += 2;
@@ -637,6 +644,9 @@
             for (int i = (int) operand - 1; i >= 0; i--) {
                 if (!gpuTlaPop(stack, &sp, &a) || a.kind != 0) return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
                 domains[i] = a.ref;
+                if (!gpuTlaPrepareSetDomain(heap, heapTop, heapWords, &domains[i])) {
+                    return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+                }
                 if (!gpuTlaEnumSize(domains[i], &sizes[i])) return GPU_TLA_IR_STATUS_TYPE_ERROR;
                 if (sizes[i] == 0) total = 0LL;
                 if (total != 0LL) {
@@ -930,6 +940,10 @@
                     atomicAdd(&invariantMemoMetrics[arena->ordinal][arena->memoSlot].constructors, 1ULL);
             }
 #endif
+            if ((op == GPU_TLA_IR_FCN_BEGIN || op == GPU_TLA_IR_MAP_BEGIN)
+                    && !gpuTlaPrepareSetDomain(heap, heapTop, heapWords, &domain)) {
+                return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
+            }
             int size = 0;
             if (op == GPU_TLA_IR_SELECT_SEQ_BEGIN) {
                 if (!gpuTlaSequenceLength(domain, &size)) return GPU_TLA_IR_STATUS_TYPE_ERROR;
@@ -975,7 +989,7 @@
                 return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
             }
             GpuTlaLoopFrame& frame = loops[loopSp++];
-            frame.kind = op; frame.slot = slot; frame.domainOffset = a.ref.offset; frame.size = size;
+            frame.kind = op; frame.slot = slot; frame.domainOffset = domain.offset; frame.size = size;
             frame.index = 0; frame.baseSp = sp; frame.bodyPc = pc + 2; frame.endPc = endPc;
             frame.outputOffset = -1; frame.outputCount = 0;
             if (op == GPU_TLA_IR_FILTER_BEGIN || op == GPU_TLA_IR_MAP_BEGIN
@@ -992,6 +1006,8 @@
                     return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
                 }
                 frame.outputOffset = outOffset;
+                // Preserve the original offset for the function memo key.
+                frame.outputCount = a.ref.offset;
             }
             localRoots[slot] = choiceOffset;
             pc += 2;
@@ -1066,15 +1082,17 @@
                 loopSp--;
                 if (frame.kind == GPU_TLA_IR_FILTER_BEGIN || frame.kind == GPU_TLA_IR_MAP_BEGIN
                         || frame.kind == GPU_TLA_IR_SELECT_SEQ_BEGIN) {
-                    heap[frame.outputOffset] = gpuTlaMakeHeader(
-                            frame.kind == GPU_TLA_IR_SELECT_SEQ_BEGIN ? GPU_TLA_TAG_TUPLE : GPU_TLA_TAG_SET_ENUM,
-                            frame.outputCount, 0U);
+                    if (frame.kind == GPU_TLA_IR_SELECT_SEQ_BEGIN) {
+                        heap[frame.outputOffset] = gpuTlaMakeHeader(GPU_TLA_TAG_TUPLE, frame.outputCount, 0U);
+                    } else {
+                        gpuTlaFinalizeDerivedSet(heap, frame.outputOffset, frame.outputCount);
+                    }
                     if (!gpuTlaPush(stack, &sp, gpuTlaRefSlot(heap, frame.outputOffset))) return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
                 } else if (frame.kind == GPU_TLA_IR_FCN_BEGIN) {
                     const unsigned id = (unsigned long long)operand >> 32;
                     if (heapWords < 0 && id && id <= 8) {
                         auto* arena = reinterpret_cast<InvariantArena*>(heapTop);
-                        arena->memoDomains[id - 1] = frame.domainOffset;
+                        arena->memoDomains[id - 1] = frame.outputCount;
                         arena->memoResults[id - 1] = frame.outputOffset;
                         arena->memoValid |= 1U << (id - 1);
                     }

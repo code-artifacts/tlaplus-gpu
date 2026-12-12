@@ -27,10 +27,6 @@ __device__ __forceinline__ unsigned long long newLegacyIntervalFingerprint(int l
     return newLegacyAppend(newLegacyAppend(newLegacySeed(GPU_TLA_TAG_INTERVAL, 0), low), high);
 }
 
-__device__ __forceinline__ bool newLegacyIsMapping(int tag) {
-    return tag == GPU_TLA_TAG_TUPLE || tag == GPU_TLA_TAG_FCN_RCD || tag == GPU_TLA_TAG_RECORD;
-}
-
 // Physical order is sufficient for both commutative hashing and equality lookup.
 __device__ __forceinline__ void newLegacyMappingEntry(GpuTlaValueRef value, int tag, int count, int i,
         GpuSemanticRef* key, GpuTlaValueRef* child) {
@@ -48,8 +44,6 @@ __device__ __forceinline__ void newLegacyMappingEntry(GpuTlaValueRef value, int 
     }
     *child = gpuTlaChild(value, childIndex);
 }
-
-__device__ __noinline__ bool newLegacyEqual(GpuTlaValueRef left, GpuTlaValueRef right);
 
 __device__ __forceinline__ bool newLegacyKeyEqual(const GpuSemanticRef& left,
         const GpuSemanticRef& right) {
@@ -104,6 +98,91 @@ __device__ bool newLegacyIntervalEqualsSet(GpuTlaValueRef interval, GpuTlaValueR
     return (!knownUnique && size <= 64 ? __popcll(bits) : unique) == size;
 }
 
+__device__ __forceinline__ bool newLegacyEqualChild(GpuTlaValueRef left, GpuTlaValueRef right) {
+    if (left.offset == right.offset && left.heap == right.heap) return true;
+    bool handled = false;
+    const bool equal = gpuTlaTryLeafEquals(left, right, &handled);
+    return handled ? equal : newLegacyEqual(left, right);
+}
+
+__device__ bool newLegacyEqualChildren(GpuTlaValueRef left, GpuTlaValueRef right,
+        int count, int leftStart = 0, int rightStart = 0) {
+    for (int i = 0; i < count; ++i) {
+        if (!newLegacyEqualChild(gpuTlaChild(left, leftStart + i), gpuTlaChild(right, rightStart + i))) return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool newLegacyEntryMatches(GpuTlaValueRef mapping, int tag, int count,
+        int index, const GpuSemanticRef& key, GpuTlaValueRef child) {
+    GpuSemanticRef otherKey;
+    GpuTlaValueRef otherChild;
+    newLegacyMappingEntry(mapping, tag, count, index, &otherKey, &otherChild);
+    return newLegacyKeyEqual(key, otherKey) && newLegacyEqualChild(child, otherChild);
+}
+
+__device__ __noinline__ bool newLegacyEqualMappingEntries(GpuTlaValueRef left, GpuTlaValueRef right,
+        int leftTag, int rightTag, int count, int start = 0) {
+    for (int i = start; i < count; ++i) {
+        GpuSemanticRef key;
+        GpuTlaValueRef child;
+        newLegacyMappingEntry(left, leftTag, count, i, &key, &child);
+        if (newLegacyEntryMatches(right, rightTag, count, i, key, child)) continue;
+
+        // The aligned prefix has already matched. Compare entry multiplicities
+        // in the rest so even a physical duplicate cannot hide a missing key.
+        for (int j = i; j < count; ++j) {
+            newLegacyMappingEntry(left, leftTag, count, j, &key, &child);
+            int occurrences = 1;
+            for (int k = i; k < j; ++k) {
+                if (newLegacyEntryMatches(left, leftTag, count, k, key, child)) ++occurrences;
+            }
+            for (int k = i; k < count && occurrences != 0; ++k) {
+                if (newLegacyEntryMatches(right, rightTag, count, k, key, child)) --occurrences;
+            }
+            if (occurrences != 0) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+__device__ __noinline__ bool newLegacyEqualRecords(GpuTlaValueRef left, GpuTlaValueRef right, int count) {
+    for (int i = 0; i < count; ++i) {
+        const auto field = gpuTlaPayload(left, i);
+        if (field == gpuTlaPayload(right, i)
+                && newLegacyEqualChild(gpuTlaChild(left, count + i), gpuTlaChild(right, count + i))) continue;
+        // Each pair in the prefix matched. A rearrangement can only match
+        // this entry at a later occurrence of the same field.
+        for (int j = i + 1; j < count; ++j) {
+            if (field == gpuTlaPayload(right, j)) {
+                return newLegacyEqualMappingEntries(left, right, GPU_TLA_TAG_RECORD,
+                        GPU_TLA_TAG_RECORD, count, i);
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+__device__ bool newLegacyEqualDenseDomain(GpuTlaValueRef dense, bool interval,
+        GpuTlaValueRef explicitMap, int count) {
+    const long long low = interval ? gpuTlaPayload(dense, 0) : 1;
+    unsigned long long seen = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto key = gpuTlaHeader(gpuTlaChild(explicitMap, i));
+        if (gpuTlaTag(key) != GPU_TLA_TAG_INT) return false;
+        const long long index = (long long)gpuTlaSignedAux(key) - low;
+        if (index < 0 || index >= count) return false;
+        const auto bit = 1ULL << index;
+        if ((seen & bit) != 0) return false;
+        seen |= bit;
+        if (!newLegacyEqualChild(gpuTlaChild(dense, (interval ? 2 : 0) + (int)index),
+                gpuTlaChild(explicitMap, count + i))) return false;
+    }
+    return true;
+}
+
 __device__ __noinline__ bool newLegacyEqual(GpuTlaValueRef left, GpuTlaValueRef right) {
     if (left.offset == right.offset && left.heap == right.heap) return true;
     const auto lh = gpuTlaHeader(left), rh = gpuTlaHeader(right);
@@ -112,36 +191,42 @@ __device__ __noinline__ bool newLegacyEqual(GpuTlaValueRef left, GpuTlaValueRef 
 
     if (lt == GPU_TLA_TAG_INTERVAL) {
         if (rt == GPU_TLA_TAG_SET_ENUM) return newLegacyIntervalEqualsSet(left, right);
-        if (rt != GPU_TLA_TAG_INTERVAL) return false;
-        const auto low = gpuTlaPayload(left, 0), high = gpuTlaPayload(left, 1);
-        const auto otherLow = gpuTlaPayload(right, 0), otherHigh = gpuTlaPayload(right, 1);
-        return (high < low && otherHigh < otherLow) || (low == otherLow && high == otherHigh);
+        return rt == lt && gpuTlaEqualIntervalEndpoints(left, right);
     }
     if (lt == GPU_TLA_TAG_SET_ENUM) {
         if (rt == GPU_TLA_TAG_INTERVAL) return newLegacyIntervalEqualsSet(right, left);
-        return rt == lt && newLegacySetContainsAll(left, right) && newLegacySetContainsAll(right, left);
+        if (rt != lt) return false;
+        if (ln == 0 || rn == 0) return ln == rn;
+        const bool leftUnique = (gpuTlaAux(lh) & GPU_TLA_SET_UNIQUE) != 0;
+        const bool rightUnique = (gpuTlaAux(rh) & GPU_TLA_SET_UNIQUE) != 0;
+        if ((leftUnique && ln > rn) || (rightUnique && rn > ln)) return false;
+        if (ln == rn && newLegacyEqualChildren(left, right, ln)) return true;
+        return newLegacySetContainsAll(left, right)
+                && ((leftUnique && rightUnique) || newLegacySetContainsAll(right, left));
     }
-    if (newLegacyIsMapping(lt)) {
-        if (!newLegacyIsMapping(rt) || ln != rn) return false;
-        for (int i = 0; i < ln; ++i) {
-            GpuSemanticRef key;
-            GpuTlaValueRef child;
-            newLegacyMappingEntry(left, lt, ln, i, &key, &child);
-            bool found = false;
-            for (int j = 0; j < rn; ++j) {
-                GpuSemanticRef otherKey;
-                GpuTlaValueRef otherChild;
-                newLegacyMappingEntry(right, rt, rn, j, &otherKey, &otherChild);
-                if (!newLegacyKeyEqual(key, otherKey)) continue;
-                if (!newLegacyEqual(child, otherChild)) return false;
-                found = true;
-                break;
-            }
-            if (!found) return false;
+    if (gpuTlaIsMapping(lt)) {
+        if (!gpuTlaIsMapping(rt) || ln != rn) return false;
+        if (ln == 0) return true;
+        if (lt == GPU_TLA_TAG_RECORD && rt == GPU_TLA_TAG_RECORD) return newLegacyEqualRecords(left, right, ln);
+        const bool leftInterval = lt == GPU_TLA_TAG_FCN_RCD && gpuTlaAux(lh) == GPU_TLA_FCN_DOMAIN_INTERVAL;
+        const bool rightInterval = rt == GPU_TLA_TAG_FCN_RCD && gpuTlaAux(rh) == GPU_TLA_FCN_DOMAIN_INTERVAL;
+        const bool leftDense = lt == GPU_TLA_TAG_TUPLE || leftInterval;
+        const bool rightDense = rt == GPU_TLA_TAG_TUPLE || rightInterval;
+        if (leftDense && rightDense) {
+            const auto leftLow = leftInterval ? gpuTlaPayload(left, 0) : 1;
+            const auto rightLow = rightInterval ? gpuTlaPayload(right, 0) : 1;
+            return leftLow == rightLow && newLegacyEqualChildren(left, right, ln,
+                    leftInterval ? 2 : 0, rightInterval ? 2 : 0);
         }
-        return true;
+        if (ln <= 64) {
+            if (leftDense && rt == GPU_TLA_TAG_FCN_RCD) return newLegacyEqualDenseDomain(left, leftInterval, right, ln);
+            if (rightDense && lt == GPU_TLA_TAG_FCN_RCD) return newLegacyEqualDenseDomain(right, rightInterval, left, ln);
+        }
+        return newLegacyEqualMappingEntries(left, right, lt, rt, ln);
     }
-    return lt == rt && gpuTlaEqualsDispatch(left, right);
+    // Leaf comparison never calls back into the mode-specific comparator.
+    bool handled = false;
+    return lt == rt && gpuTlaTryLeafEquals(left, right, &handled);
 }
 
 struct NewLegacySetSlot {
@@ -290,7 +375,7 @@ __device__ __noinline__ unsigned long long gpuTlaNewLegacyValueFingerprint(GpuTl
         if (!knownUnique && slots == nullptr) return newLegacySetFingerprintWithWorkspace(value, count);
         return newLegacyGeneralSetFingerprint(value, count, knownUnique, slots, available);
     }
-    if (!newLegacyIsMapping(tag)) return newLegacySeed(tag, count, gpuTlaAux(header));
+    if (!gpuTlaIsMapping(tag)) return newLegacySeed(tag, count, gpuTlaAux(header));
 
     NewLegacySums sums;
     for (int i = 0; i < count; ++i) {

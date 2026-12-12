@@ -1111,6 +1111,7 @@ __host__ __device__ __forceinline__ GpuTlaValueRef gpuTlaChild(const GpuTlaValue
 
 
 __host__ __device__ bool gpuTlaEquals(const GpuTlaValueRef a, const GpuTlaValueRef b);
+__device__ __noinline__ bool newLegacyEqual(GpuTlaValueRef left, GpuTlaValueRef right);
 __host__ __device__ bool gpuTlaMember(const GpuTlaValueRef elem, const GpuTlaValueRef set);
 __host__ __device__ bool gpuTlaFcnApply(const GpuTlaValueRef fcn, const GpuTlaValueRef arg, GpuTlaValueRef* out);
 __host__ __device__ unsigned long long gpuTlaFingerprint(const GpuTlaValueRef v);
@@ -1157,6 +1158,10 @@ __host__ __device__ __forceinline__ int gpuTlaIntervalSize(const GpuTlaValueRef 
     return high < low ? 0 : high - low + 1;
 }
 
+__host__ __device__ __forceinline__ bool gpuTlaIsMapping(int tag) {
+    return tag == GPU_TLA_TAG_TUPLE || tag == GPU_TLA_TAG_FCN_RCD || tag == GPU_TLA_TAG_RECORD;
+}
+
 __host__ __device__ bool gpuTlaTupleEqualsFcnInterval(const GpuTlaValueRef tuple, const GpuTlaValueRef fcn) {
     const int tupleArity = gpuTlaArity(gpuTlaHeader(tuple));
     const int fcnArity = gpuTlaArity(gpuTlaHeader(fcn));
@@ -1182,9 +1187,24 @@ __host__ __device__ bool gpuTlaIntervalEqualsSet(const GpuTlaValueRef interval, 
     return true;
 }
 
+__host__ __device__ __forceinline__ bool gpuTlaEqualIntervalEndpoints(
+        const GpuTlaValueRef a, const GpuTlaValueRef b) {
+    const long long lowA = gpuTlaPayload(a, 0), highA = gpuTlaPayload(a, 1);
+    const long long lowB = gpuTlaPayload(b, 0), highB = gpuTlaPayload(b, 1);
+#ifdef __CUDA_ARCH__
+    // Function application must accept any empty interval as a key for the
+    // retained representative of a deduplicated empty domain member.
+    if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64 && highA < lowA && highB < lowB) return true;
+#endif
+    return lowA == lowB && highA == highB;
+}
+
 // Keep recursive composite comparisons behind a stable device call boundary.
 // Inlining clones into both IR variants can exceed the existing thread stack.
 __host__ __device__ __noinline__ bool gpuTlaEquals(const GpuTlaValueRef a, const GpuTlaValueRef b) {
+#ifdef __CUDA_ARCH__
+    if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) return newLegacyEqual(a, b);
+#endif
     const long long ah = gpuTlaHeader(a);
     const long long bh = gpuTlaHeader(b);
     const int at = gpuTlaTag(ah);
@@ -1211,7 +1231,7 @@ __host__ __device__ __noinline__ bool gpuTlaEquals(const GpuTlaValueRef a, const
     case GPU_TLA_TAG_MODEL:
         return ah == bh && gpuTlaPayload(a, 0) == gpuTlaPayload(b, 0) && gpuTlaPayload(a, 1) == gpuTlaPayload(b, 1);
     case GPU_TLA_TAG_INTERVAL:
-        return gpuTlaPayload(a, 0) == gpuTlaPayload(b, 0) && gpuTlaPayload(a, 1) == gpuTlaPayload(b, 1);
+        return gpuTlaEqualIntervalEndpoints(a, b);
     case GPU_TLA_TAG_TUPLE:
         for (int i = 0; i < arity; i++) {
             if (!gpuTlaEquals(gpuTlaChild(a, i), gpuTlaChild(b, i))) return false;
@@ -1300,7 +1320,12 @@ __host__ __device__ __forceinline__ bool gpuTlaTryLeafEquals(
         if ((at == GPU_TLA_TAG_INTERVAL && bt == GPU_TLA_TAG_SET_ENUM)
                 || (at == GPU_TLA_TAG_SET_ENUM && bt == GPU_TLA_TAG_INTERVAL)
                 || (at == GPU_TLA_TAG_TUPLE && bt == GPU_TLA_TAG_FCN_RCD)
-                || (at == GPU_TLA_TAG_FCN_RCD && bt == GPU_TLA_TAG_TUPLE)) {
+                || (at == GPU_TLA_TAG_FCN_RCD && bt == GPU_TLA_TAG_TUPLE)
+#ifdef __CUDA_ARCH__
+                || (gpuTlaIsMapping(at) && gpuTlaIsMapping(bt)
+                        && dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64)
+#endif
+                ) {
             *handled = false;
             return false;
         }
@@ -1319,8 +1344,7 @@ __host__ __device__ __forceinline__ bool gpuTlaTryLeafEquals(
         return ah == bh && gpuTlaPayload(a, 0) == gpuTlaPayload(b, 0)
                 && gpuTlaPayload(a, 1) == gpuTlaPayload(b, 1);
     case GPU_TLA_TAG_INTERVAL:
-        return gpuTlaPayload(a, 0) == gpuTlaPayload(b, 0)
-                && gpuTlaPayload(a, 1) == gpuTlaPayload(b, 1);
+        return gpuTlaEqualIntervalEndpoints(a, b);
     case GPU_TLA_TAG_OPAQUE:
         return ah == bh && gpuTlaPayload(a, 0) == gpuTlaPayload(b, 0);
     default:
@@ -2787,16 +2811,206 @@ __device__ bool gpuTlaAllocInterval(long long* heap, int* heapTop, int heapWords
     return true;
 }
 
+template<typename Offset>
+__device__ int gpuTlaCopyNarrowIntegerSet(const long long* heap, const Offset* elems, int count,
+        long long* output) {
+    int low = INT_MAX, high = INT_MIN;
+    int unique = 0;
+    unsigned long long seen = 0;
+    for (int i = 0; i < count; ++i) {
+        const long long header = heap[elems[i]];
+        if (gpuTlaTag(header) != GPU_TLA_TAG_INT) return -1;
+        const int number = gpuTlaSignedAux(header);
+        low = min(low, number);
+        high = max(high, number);
+        if ((long long)high - low >= 64) return -1;
+        // In a span of at most 63, distinct integers have distinct low six bits.
+        const auto bit = 1ULL << (static_cast<unsigned int>(number) & 63U);
+        if ((seen & bit) == 0) {
+            output[unique++] = elems[i];
+            seen |= bit;
+        }
+    }
+    return unique;
+}
+
+__device__ __forceinline__ bool gpuTlaIsScalarSetTag(int tag) {
+    return tag == GPU_TLA_TAG_INT || tag == GPU_TLA_TAG_INTERVAL || tag == GPU_TLA_TAG_BOOL
+            || tag == GPU_TLA_TAG_MODEL || tag == GPU_TLA_TAG_STRING;
+}
+
+template<typename Offset>
+__device__ int gpuTlaCopyBooleanSet(const long long* heap, const Offset* elems, int count,
+        long long* output) {
+    unsigned seen = 0;
+    int unique = 0;
+    for (int i = 0; i < count; ++i) {
+        const long long header = heap[elems[i]];
+        if (gpuTlaTag(header) != GPU_TLA_TAG_BOOL) return -1;
+        const unsigned bit = gpuTlaAux(header) == 0 ? 1U : 2U;
+        if ((seen & bit) == 0) {
+            output[unique++] = elems[i];
+            seen |= bit;
+        }
+    }
+    return unique;
+}
+
+template<int Tag>
+__device__ __forceinline__ uint64_t gpuTlaScalarSetMemberKey(const long long* heap, int offset) {
+    if constexpr (Tag == GPU_TLA_TAG_INT) {
+        return gpuTlaAux(heap[offset]);
+    } else if constexpr (Tag == GPU_TLA_TAG_INTERVAL) {
+        const int low = (int)heap[offset + 1], high = (int)heap[offset + 2];
+        if (high < low) return UINT32_MAX; // (0, -1)
+        return (uint64_t(uint32_t(low)) << 32) | uint32_t(high);
+    } else if constexpr (Tag == GPU_TLA_TAG_MODEL) {
+        // TLC interns each model value at a unique index. Include its type,
+        // and compare the rest of the encoding when a probe matches.
+        return (uint64_t(uint32_t(heap[offset + 1])) << 32) | uint32_t(heap[offset + 2]);
+    } else {
+        static_assert(Tag == GPU_TLA_TAG_STRING);
+        return (uint64_t)heap[offset + 1];
+    }
+}
+
+template<int Tag>
+__device__ __forceinline__ bool gpuTlaScalarSetMemberMatches(const long long* heap, int existing,
+        int candidate, uint64_t key) {
+    if (key != gpuTlaScalarSetMemberKey<Tag>(heap, existing)) return false;
+    if constexpr (Tag == GPU_TLA_TAG_MODEL) return heap[existing] == heap[candidate];
+    return true;
+}
+
+// The table stores ordinals in the compact output, so every probe can compare
+// the original scalar encoding without a second key array.
+template<int Tag, typename Offset>
+__device__ __noinline__ int gpuTlaCopyScalarSetWithTable(const long long* heap, const Offset* elems,
+        int count, long long* output) {
+    int slots[NEW_LEGACY_SET_SLOTS];
+    int capacity = 2;
+    while (capacity < 2 * count && capacity < NEW_LEGACY_SET_SLOTS) capacity *= 2;
+    for (int i = 0; i < capacity; ++i) slots[i] = -1;
+    const unsigned mask = capacity - 1;
+    int unique = 0;
+    for (int i = 0; i < count; ++i) {
+        const int reference = (int)elems[i];
+        if (gpuTlaTag(heap[reference]) != Tag) return -1;
+        const auto key = gpuTlaScalarSetMemberKey<Tag>(heap, reference);
+        bool duplicate = false;
+        if (unique < capacity / 2) {
+            unsigned bucket = (unsigned)gpuTlaMix64(key) & mask;
+            // Each occupied slot denotes a distinct member, so an empty
+            // bucket is always reachable while the table is in use.
+            while (slots[bucket] >= 0) {
+                if (gpuTlaScalarSetMemberMatches<Tag>(heap, (int)output[slots[bucket]], reference, key)) {
+                    duplicate = true;
+                    break;
+                }
+                bucket = (bucket + 1) & mask;
+            }
+            if (!duplicate) slots[bucket] = unique;
+        } else {
+            for (int j = 0; j < unique; ++j) {
+                if (gpuTlaScalarSetMemberMatches<Tag>(heap, (int)output[j], reference, key)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if (!duplicate) output[unique++] = reference;
+    }
+    return unique;
+}
+
+template<typename Offset>
+__device__ int gpuTlaCopyDistinctScalarSet(const long long* heap, const Offset* elems, int count,
+        long long* output) {
+    const int tag = gpuTlaTag(heap[elems[0]]);
+    switch (tag) {
+    case GPU_TLA_TAG_INT: {
+        const int unique = gpuTlaCopyNarrowIntegerSet(heap, elems, count, output);
+        if (unique >= 0) return unique;
+        return gpuTlaCopyScalarSetWithTable<GPU_TLA_TAG_INT>(heap, elems, count, output);
+    }
+    case GPU_TLA_TAG_INTERVAL:
+        return gpuTlaCopyScalarSetWithTable<GPU_TLA_TAG_INTERVAL>(heap, elems, count, output);
+    case GPU_TLA_TAG_BOOL:
+        return gpuTlaCopyBooleanSet(heap, elems, count, output);
+    case GPU_TLA_TAG_MODEL:
+        return gpuTlaCopyScalarSetWithTable<GPU_TLA_TAG_MODEL>(heap, elems, count, output);
+    case GPU_TLA_TAG_STRING:
+        return gpuTlaCopyScalarSetWithTable<GPU_TLA_TAG_STRING>(heap, elems, count, output);
+    default:
+        return -1;
+    }
+}
+
+__device__ int gpuTlaHomogeneousScalarTag(const long long* heap, const long long* elems, int count) {
+    const int tag = gpuTlaTag(heap[elems[0]]);
+    if (!gpuTlaIsScalarSetTag(tag)) return -1;
+    for (int i = 1; i < count; ++i) {
+        if (gpuTlaTag(heap[elems[i]]) != tag) return -1;
+    }
+    return tag;
+}
+
+__device__ __forceinline__ unsigned gpuTlaProvenUniqueSetAux() {
+    return dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64 ? GPU_TLA_SET_UNIQUE : 0U;
+}
+
+// FILTER and MAP compare each retained value against their output.
+__device__ __forceinline__ void gpuTlaFinalizeDerivedSet(long long* heap, int offset, int count) {
+    heap[offset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, count, gpuTlaProvenUniqueSetAux());
+}
+
+enum class GpuTlaSetConstruction { Unchecked, Literal, ProvenUnique };
+
 __device__ bool gpuTlaAllocSetEnum(long long* heap, int* heapTop, int heapWords, const int* elems, int count,
-        GpuTlaValueRef* out) {
+        GpuTlaValueRef* out, GpuTlaSetConstruction construction = GpuTlaSetConstruction::Unchecked) {
     if (count < 0) return false;
     int off = -1;
     if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + count, &off)) return false;
-    heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, count, 0U);
-    for (int i = 0; i < count; i++) heap[off + 1 + i] = (long long) elems[i];
+    int unique = -1;
+    if (count > 1 && construction == GpuTlaSetConstruction::Literal
+            && dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+        unique = gpuTlaCopyDistinctScalarSet(heap, elems, count, heap + off + 1);
+    }
+    if (unique >= 0) {
+        heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, unique, GPU_TLA_SET_UNIQUE);
+    } else {
+        for (int i = 0; i < count; i++) heap[off + 1 + i] = (long long) elems[i];
+        const unsigned aux = count <= 1 || construction == GpuTlaSetConstruction::ProvenUnique
+                ? gpuTlaProvenUniqueSetAux() : 0U;
+        heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, count, aux);
+    }
     out->heap = heap;
     out->offset = off;
     return true;
+}
+
+__device__ __noinline__ bool gpuTlaCopyScalarDomain(long long* heap, int* heapTop, int heapWords,
+        GpuTlaValueRef* domain, int count) {
+    const auto* elems = domain->heap + domain->offset + 1;
+    if (gpuTlaHomogeneousScalarTag(domain->heap, elems, count) < 0) return true;
+    int offset = -1;
+    if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + count, &offset)) return false;
+    const int unique = gpuTlaCopyDistinctScalarSet(domain->heap, elems, count, heap + offset + 1);
+    heap[offset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, unique, GPU_TLA_SET_UNIQUE);
+    *domain = {heap, offset};
+    return true;
+}
+
+__device__ __forceinline__ bool gpuTlaPrepareSetDomain(long long* heap, int* heapTop, int heapWords,
+        GpuTlaValueRef* domain) {
+    if (dSemanticIdentityMode != GPU_IDENTITY_NEW_LEGACY64) return true;
+    const auto header = gpuTlaHeader(*domain);
+    const int count = gpuTlaArity(header);
+    if (gpuTlaTag(header) != GPU_TLA_TAG_SET_ENUM || count < 2
+            || (gpuTlaAux(header) & GPU_TLA_SET_UNIQUE) != 0) return true;
+    const int tag = gpuTlaTag(gpuTlaHeader(gpuTlaChild(*domain, 0)));
+    if (!gpuTlaIsScalarSetTag(tag)) return true;
+    return gpuTlaCopyScalarDomain(heap, heapTop, heapWords, domain, count);
 }
 
 __device__ bool gpuTlaAllocTuple(long long* heap, int* heapTop, int heapWords, const int* elems, int count,
@@ -2891,7 +3105,8 @@ __device__ bool gpuTlaDomain(long long* heap, int* heapTop, int heapWords,
             if (!gpuTlaAppendUniqueOffset(heap, elems, &count, 256,
                     (int) gpuTlaPayload(value, i), capacityError)) return false;
         }
-        return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out);
+        return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out,
+            GpuTlaSetConstruction::ProvenUnique);
     }
     return false;
 }
@@ -2923,7 +3138,8 @@ __device__ bool gpuTlaUnion(long long* heap, int* heapTop, int heapWords,
             return false;
         }
     }
-    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out);
+    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out,
+            GpuTlaSetConstruction::ProvenUnique);
 }
 
 __device__ bool gpuTlaAllocRecord(long long* heap, int* heapTop, int heapWords, const long long* fields,
@@ -2964,7 +3180,8 @@ __device__ __noinline__ bool gpuTlaAllocRecordSetOne(long long* heap, int* heapT
             elems, &count, 512, capacityError)) return false;
     int off = -1;
     if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + count, &off)) return false;
-    heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, count, 0U);
+    // Distinct field values give distinct one-field records.
+    heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, count, gpuTlaProvenUniqueSetAux());
     for (int i = 0; i < count; i++) {
         long long fields[1];
         int values[1];
@@ -3028,7 +3245,9 @@ __device__ __noinline__ bool gpuTlaAllocSetOfFcns(long long* heap, int* heapTop,
     int domainCount = 0;
     int elems[256];
     int valueCount = 0;
-    if (!gpuTlaCollectSetElements(heap, heapTop, heapWords, domainSet,
+    GpuTlaValueRef domain = domainSet;
+    if (!gpuTlaPrepareSetDomain(heap, heapTop, heapWords, &domain)) return false;
+    if (!gpuTlaCollectSetElements(heap, heapTop, heapWords, domain,
             domainOffsets, &domainCount, 256, capacityError)) return false;
     for (int i = 0; i < domainCount; i++) domains[i] = (long long) domainOffsets[i];
     if (!gpuTlaCollectSetElements(heap, heapTop, heapWords, rangeSet,
@@ -3044,7 +3263,8 @@ __device__ __noinline__ bool gpuTlaAllocSetOfFcns(long long* heap, int* heapTop,
     const int total = (int) total64;
     int off = -1;
     if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + total, &off)) return false;
-    heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, total, 0U);
+    // Each combination assigns different values on the same distinct keys.
+    heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, total, gpuTlaProvenUniqueSetAux());
     int values[256];
     for (int combo = 0; combo < total; combo++) {
         long long q = combo;
@@ -3272,7 +3492,8 @@ __device__ bool gpuTlaSetUnion(long long* heap, int* heapTop, int heapWords, con
             elems, &count, 512, capacityError)) return false;
     if (!gpuTlaCollectSetElements(heap, heapTop, heapWords, right,
             elems, &count, 512, capacityError)) return false;
-    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out);
+    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out,
+            GpuTlaSetConstruction::ProvenUnique);
 }
 
 __device__ bool gpuTlaSetIntersect(long long* heap, int* heapTop, int heapWords, const GpuTlaValueRef left,
@@ -3292,7 +3513,8 @@ __device__ bool gpuTlaSetIntersect(long long* heap, int* heapTop, int heapWords,
                     elem.offset, capacityError)) return false;
         }
     }
-    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out);
+    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out,
+            GpuTlaSetConstruction::ProvenUnique);
 }
 
 __device__ bool gpuTlaSetDiff(long long* heap, int* heapTop, int heapWords, const GpuTlaValueRef left,
@@ -3312,7 +3534,8 @@ __device__ bool gpuTlaSetDiff(long long* heap, int* heapTop, int heapWords, cons
                     elem.offset, capacityError)) return false;
         }
     }
-    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out);
+    return gpuTlaAllocSetEnum(heap, heapTop, heapWords, elems, count, out,
+            GpuTlaSetConstruction::ProvenUnique);
 }
 
 __device__ bool gpuTlaSubset(long long* heap, int* heapTop, int heapWords,
@@ -3349,7 +3572,8 @@ __device__ bool gpuTlaSubset(long long* heap, int* heapTop, int heapWords,
     const int subsetCount = 1 << count;
     int outOff = -1;
     if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + subsetCount, &outOff)) return false;
-    heap[outOff] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, subsetCount, 0U);
+    // A different mask selects a different subset of the distinct base members.
+    heap[outOff] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, subsetCount, gpuTlaProvenUniqueSetAux());
     out->heap = heap;
     out->offset = outOff;
     for (int mask = 0; mask < subsetCount; mask++) {
@@ -3359,7 +3583,8 @@ __device__ bool gpuTlaSubset(long long* heap, int* heapTop, int heapWords,
             if (((mask >> i) & 1) != 0) memberOffsets[memberCount++] = elems[i];
         }
         GpuTlaValueRef subset;
-        if (!gpuTlaAllocSetEnum(heap, heapTop, heapWords, memberOffsets, memberCount, &subset)) return false;
+        if (!gpuTlaAllocSetEnum(heap, heapTop, heapWords, memberOffsets, memberCount, &subset,
+                GpuTlaSetConstruction::ProvenUnique)) return false;
         heap[outOff + 1 + mask] = (long long) subset.offset;
     }
     return true;

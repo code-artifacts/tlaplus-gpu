@@ -134,6 +134,44 @@ for arm in cpu resume-false resume-true; do
 done
 printf 'PASS equal interval and enum set with and without resumable probing\n'
 
+integer_set="$models/NarrowIntegerSetFunction"
+run_case NarrowIntegerSet-cpu 0 "$integer_set.tla" "$integer_set.cfg" -Dtlc2.TLCGlobals.useGPU=false
+for resume in false true; do
+    label="NarrowIntegerSet-resume-$resume"
+    run_case "$label" 0 "$integer_set.tla" "$integer_set.cfg" "${gpu[@]}" \
+        -Dtlc.gpu.checked.identity=new-legacy64 "-Dtlc.gpu.checked.visited.resume=$resume"
+    grep -Fq 'identityMode=new-legacy64' "$out/$label/run.log"
+    compare_layers "$out/NarrowIntegerSet-cpu/layers" "$out/$label/layers"
+done
+for arm in cpu resume-false resume-true; do
+    grep -Fq '2 states generated, 1 distinct states found, 0 states left on queue.' "$out/NarrowIntegerSet-$arm/run.log"
+done
+printf 'PASS narrow integer function domains with and without resumable probing\n'
+
+scalar_set="$models/ScalarSetDomains"
+run_case ScalarSet-cpu 0 "$scalar_set.tla" "$scalar_set.cfg" -Dtlc2.TLCGlobals.useGPU=false
+for resume in false true; do
+    label="ScalarSet-resume-$resume"
+    run_case "$label" 0 "$scalar_set.tla" "$scalar_set.cfg" "${gpu[@]}" \
+        -Dtlc.gpu.checked.identity=new-legacy64 "-Dtlc.gpu.checked.visited.resume=$resume"
+    grep -Fq 'identityMode=new-legacy64' "$out/$label/run.log"
+    grep -Fq '2 states generated, 1 distinct states found, 0 states left on queue.' "$out/$label/run.log"
+done
+grep -Fq '2 states generated, 1 distinct states found, 0 states left on queue.' "$out/ScalarSet-cpu/run.log"
+printf 'PASS wide integer and interval domains with and without resumable probing\n'
+
+semantic_values="$models/SemanticEqualityAndScalarDomains"
+run_case SemanticValues-cpu 0 "$semantic_values.tla" "$semantic_values.cfg" -Dtlc2.TLCGlobals.useGPU=false
+grep -Fq '3 states generated, 2 distinct states found, 0 states left on queue.' "$out/SemanticValues-cpu/run.log"
+for resume in false true; do
+    label="SemanticValues-resume-$resume"
+    run_case "$label" 0 "$semantic_values.tla" "$semantic_values.cfg" "${gpu[@]}" \
+        -Dtlc.gpu.checked.identity=new-legacy64 "-Dtlc.gpu.checked.visited.resume=$resume"
+    grep -Fq '3 states generated, 2 distinct states found, 0 states left on queue.' "$out/$label/run.log"
+    compare_layers "$out/SemanticValues-cpu/layers" "$out/$label/layers"
+done
+printf 'PASS semantic equality and scalar domains with and without resumable probing\n'
+
 probe="$models/VisitedProbe.tla"
 for scenario in InitialInvariant SuccessorInvariant Deadlock VisitedAction VisitedLiveness VisitedLivenessViolation; do
     case "$scenario" in
