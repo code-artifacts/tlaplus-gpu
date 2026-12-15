@@ -4,8 +4,18 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 launcher=./states/unknown-gpu-speed.s1wSQ9ow/candidate/tlc-gpu
 
+# 无参数时沿用原来的五项，--all 另外运行 RM7 和 MCPaxosSmall。
+if [[ $# -gt 2 || ( $# -gt 0 && $1 != --all ) ]]; then
+    printf '用法  %s [--all [GPU_LAUNCHER]]\n' "$0" >&2
+    exit 2
+fi
+if [[ $# == 2 ]]; then
+    launcher=$2
+    TIMEFORMAT='wall_seconds=%3R'
+fi
+
 if [[ ! -x $launcher ]]; then
-    printf '找不到可执行的 GPU 候选入口：%s/%s\n' "$PWD" "$launcher" >&2
+    printf '找不到可执行的 GPU 候选入口：%s\n' "$launcher" >&2
     exit 1
 fi
 
@@ -25,10 +35,20 @@ run_model() {
     fi
 }
 
+if [[ ${1-} == --all ]]; then
+    run_model 'TwoPhase RM7' TwoPhase.tla TwoPhaseRM7.cfg
+fi
 run_model 'TwoPhase RM10' TwoPhase.tla TwoPhase_P10.cfg
 run_model 'MCPaxos' MCPaxos.tla MCPaxos.cfg
+if [[ ${1-} == --all ]]; then
+    run_model 'TwoPhase RM11' TwoPhase.tla TwoPhase.cfg
+fi
 run_model 'SlushLarge' experiment/middle/Slush/Slush.tla experiment/middle/Slush/SlushLarge.cfg
-run_model 'TwoPhase RM11' TwoPhase.tla TwoPhase.cfg
+if [[ ${1-} == --all ]]; then
+    run_model 'MCPaxosSmall' MCPaxosSmall.tla MCPaxosSmall.cfg
+else
+    run_model 'TwoPhase RM11' TwoPhase.tla TwoPhase.cfg
+fi
 run_model 'MCPaxosB4' MCPaxos.tla MCPaxosB4.cfg
 
 if (( ${#failed[@]} )); then
@@ -36,4 +56,4 @@ if (( ${#failed[@]} )); then
     printf '  %s\n' "${failed[@]}" >&2
     exit 1
 fi
-printf '\n五项模型检测均已完成。\n'
+printf '\n全部模型检测均已完成。\n'

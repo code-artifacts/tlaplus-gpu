@@ -36,15 +36,35 @@ public final class GpuNewLegacy64Checks {
     }
 
     private static long intervalHash(final long low, final long high) {
-        if (high < low) return containerHash(CheckedValueEncoder.TAG_SET_ENUM, List.of());
-        return step(step(seed(CheckedValueEncoder.TAG_INTERVAL, 0), low), high);
+        final long endpoints = high < low ? packInts(0, -1) : packInts((int) low, (int) high);
+        return GpuLegacy64Checks.mix(endpoints ^ 0x3c6ef372fe94f82bL);
+    }
+
+    private static long packInts(final int first, final int second) {
+        return (Integer.toUnsignedLong(first) << Integer.SIZE) | Integer.toUnsignedLong(second);
+    }
+
+    private static long mixWord(final long word) {
+        final long product = word * 0x9ddfea08eb382d69L;
+        return product ^ (product >>> 47);
+    }
+
+    private static long combine(final long prefix, final long word) {
+        return mixWord(prefix ^ mixWord(prefix ^ word)) * 0x9ddfea08eb382d69L;
     }
 
     private static long containerHash(final int tag, final List<Long> items) {
+        return containerHash(tag, items, new boolean[0]);
+    }
+
+    private static long containerHash(final int tag, final List<Long> items, final boolean[] integerPairs) {
         long left = 0, right = 0;
-        for (long item : items) {
+        for (int i = 0; i < items.size(); ++i) {
+            final long item = items.get(i);
             left += step(0x13198a2e03707344L, item);
-            right += step(0xa4093822299f31d0L, item);
+            final long salt = i < integerPairs.length && integerPairs[i]
+                    ? 0x082efa98ec4e6c89L : 0xa4093822299f31d0L;
+            right += step(salt, item);
         }
         return step(step(seed(tag, items.size()), left), right);
     }
@@ -78,11 +98,24 @@ public final class GpuNewLegacy64Checks {
         if (mapping instanceof FcnRcdValue) {
             final FcnRcdValue function = (FcnRcdValue) mapping;
             final List<Long> items = new ArrayList<>();
+            final boolean[] integerPairs = new boolean[function.values.length];
             for (int i = 0; i < function.values.length; ++i) {
                 final Value key = function.intv == null ? function.domain[i] : IntValue.gen(function.intv.low + i);
-                items.add(step(step(0x243f6a8885a308d3L, valueHash(key)), valueHash(function.values[i])));
+                final Value child = function.values[i];
+                if (key instanceof IntValue && child instanceof IntValue) {
+                    final long pair = GpuLegacy64Checks.mix(packInts(((IntValue) key).val, ((IntValue) child).val)
+                            ^ 0xbb67ae8584caa73bL);
+                    if (function.values.length == 1) return pair;
+                    integerPairs[i] = true;
+                    items.add(pair);
+                } else {
+                    final long pair = combine(valueHash(key) ^ 0x243f6a8885a308d3L,
+                            valueHash(child) ^ 0x452821e638d01377L);
+                    if (function.values.length == 1) return GpuLegacy64Checks.mix(pair ^ 0x3bd39e10cb0ef593L);
+                    items.add(pair);
+                }
             }
-            return containerHash(CheckedValueEncoder.TAG_FCN_RCD, items);
+            return containerHash(CheckedValueEncoder.TAG_FCN_RCD, items, integerPairs);
         }
         final var encoded = CheckedValueEncoder.encodeSemanticValue(value);
         return GpuLegacy64Checks.hash(encoded.heap, encoded.root);
@@ -98,10 +131,24 @@ public final class GpuNewLegacy64Checks {
         return left.equals(right);
     }
 
-    private static long stateHash(final TLCState state) {
-        long hash = 0x6a09e667f3bcc909L ^ state.getVars().length;
-        for (var variable : state.getVars()) {
-            hash = step(hash, valueHash((Value) state.lookup(variable.getName())));
+    static long stateHash(final TLCState state) {
+        final var variables = state.getVars();
+        if (variables.length == 1) {
+            final Value value = (Value) state.lookup(variables[0].getName());
+            return GpuLegacy64Checks.mix(valueHash(value) ^ 0xa54ff53a5f1d36f1L);
+        }
+        if (variables.length == 2 && state.lookup(variables[0].getName()) instanceof IntValue
+                && state.lookup(variables[1].getName()) instanceof IntValue) {
+            final int first = ((IntValue) state.lookup(variables[0].getName())).val;
+            final int second = ((IntValue) state.lookup(variables[1].getName())).val;
+            return GpuLegacy64Checks.mix(packInts(first, second) ^ 0x510e527fade682d1L);
+        }
+        long hash = 0x6a09e667f3bcc909L ^ variables.length;
+        long position = 0x9b05688c2b3e6c1fL;
+        for (var variable : variables) {
+            final long word = valueHash((Value) state.lookup(variable.getName()));
+            hash = combine(hash, word ^ position);
+            position += GpuLegacy64Checks.GOLD;
         }
         return hash;
     }
@@ -270,6 +317,11 @@ public final class GpuNewLegacy64Checks {
             fixtures.equal("span-" + size, "range-" + size);
         }
         final int min = fixtures.roots.get("int-min"), max = fixtures.roots.get("int-max");
+        fixtures.root("single-extreme-explicit", heapBuilder.object(6, 1, 0, min, max));
+        fixtures.root("single-extreme-interval", heapBuilder.object(6, 1, 1,
+                Integer.MIN_VALUE, Integer.MIN_VALUE, max));
+        fixtures.root("single-extreme-swapped", heapBuilder.object(6, 1, 0, max, min));
+        fixtures.root("fcn-swapped-values", heapBuilder.object(6, 2, 0, one, two, three, two));
         fixtures.root("extreme-set", heapBuilder.object(5, 3, 0, min, max, max));
         fixtures.root("extreme-set2", heapBuilder.object(5, 2, 0, max, min));
         fixtures.root("extreme-range", heapBuilder.object(8, 0, 0, Integer.MIN_VALUE, Integer.MAX_VALUE));
@@ -322,6 +374,20 @@ public final class GpuNewLegacy64Checks {
             require(a != b && visited[0] != visited[1], Arrays.toString(pair));
         }
         System.out.printf("PASS %d TLC-equal pairs with identical GPU keys and IDs%n", fixtures.equal.size());
+        final long extremePair = hashes.get("single-extreme-explicit");
+        final long intervalPair = hashes.get("single-extreme-interval");
+        final int[] extremeIds = ids(extremePair, intervalPair);
+        require(equal(values.get("single-extreme-explicit"), values.get("single-extreme-interval"))
+                && extremePair == intervalPair && extremeIds[0] > 0 && extremeIds[0] == extremeIds[1],
+                "virtual INT_MIN and explicit INT_MIN must encode alike");
+        for (String[] swapped : new String[][] {
+            {"single-extreme-explicit", "single-extreme-swapped"}, {"fcn-explicit", "fcn-swapped-values"}
+        }) {
+            final long a = hashes.get(swapped[0]), b = hashes.get(swapped[1]);
+            final int[] visited = ids(a, b);
+            require(!equal(values.get(swapped[0]), values.get(swapped[1])) && a != b && visited[0] != visited[1],
+                    "swapping keys and values or reassigning values must change the map");
+        }
 
         final long first = 0L;
         long second = 1L;
@@ -333,6 +399,14 @@ public final class GpuNewLegacy64Checks {
         final int[] visited = ids(concurrent);
         require(visited[0] > 0 && visited[1] > 0 && visited[0] != visited[1], "same bucket distinct keys");
         for (int i = 0; i < visited.length; ++i) require(visited[i] == visited[i & 1], "concurrent IDs");
+        final long[] boundaryKeys = {0L, 1L, Long.MAX_VALUE, Long.MIN_VALUE, -1L};
+        final long[] repeated = Arrays.copyOf(boundaryKeys, 2 * boundaryKeys.length);
+        System.arraycopy(boundaryKeys, 0, repeated, boundaryKeys.length, boundaryKeys.length);
+        final int[] boundaryIds = ids(repeated);
+        for (int i = 0; i < boundaryKeys.length; ++i) {
+            require(boundaryIds[i] > 0 && boundaryIds[i] == boundaryIds[i + boundaryKeys.length], "boundary key ID");
+            for (int j = 0; j < i; ++j) require(boundaryIds[i] != boundaryIds[j], "boundary keys merged");
+        }
         final long[] tooMany = new long[2049];
         for (int i = 0; i < tooMany.length; ++i) tooMany[i] = i;
         try {
@@ -381,6 +455,9 @@ public final class GpuNewLegacy64Checks {
     }
 
     public static void main(final String[] args) throws IOException {
+        // These device oracles construct values outside the fixture's TLC state domain.
+        // Exercise the generic mode-4 formula independently of model-specific encoding.
+        System.setProperty("tlc.gpu.checked.finite.domain", "false");
         if (args.length == 0) {
             FP64.Init(80);
             GPUCheckedKernel.semanticBackendPrepare(true, 0, 1, new int[0], new long[0], new int[0],

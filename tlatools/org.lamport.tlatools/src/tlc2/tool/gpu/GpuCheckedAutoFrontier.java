@@ -14,6 +14,8 @@ public final class GpuCheckedAutoFrontier {
     private static GpuCheckedExecutionPlan plan;
     private static GpuCheckedTlaSuccessorIR ir;
     private static GpuCheckedSemanticDescriptor semanticDescriptor;
+    private static GpuFiniteStateDomain.Plan finiteDomain;
+    private static GpuFiniteStateDictionary finiteDictionary;
     private static long initialStates;
     private static long[] lastStats = new long[12];
     private static ILiveCheck liveCheck;
@@ -51,6 +53,19 @@ public final class GpuCheckedAutoFrontier {
         plan = executionPlan;
         ir = null;
         semanticDescriptor = null;
+        finiteDomain = GpuCheckedIdentity.configured() == GpuCheckedIdentity.NEW_LEGACY64
+                ? GpuFiniteStateDomain.analyze(modelTool) : null;
+        finiteDictionary = null;
+        if (finiteDomain != null && finiteDomain.reason == null
+                && Boolean.parseBoolean(System.getProperty("tlc.gpu.checked.finite.domain", "true"))) {
+            try {
+                finiteDictionary = GpuFiniteStateDictionary.from(finiteDomain);
+            } catch (UnsupportedOperationException | IllegalArgumentException e) {
+                finiteDomain = new GpuFiniteStateDomain.Plan(java.util.List.of(), 0,
+                        e.getMessage(), finiteDomain.elapsedNanos);
+            }
+        }
+
         initialStates = 0L;
         lastStats = new long[12];
         liveCheck = modelLiveCheck;
@@ -63,6 +78,7 @@ public final class GpuCheckedAutoFrontier {
         }
         final CheckedValueEncoder.EncodedSemanticState encoded =
                 CheckedValueEncoder.encodeSemanticState(state);
+        if (finiteDictionary != null) finiteDomain.encode(state);
         if (initialStates == 0L) {
             initializeUnified(state, encoded);
         } else {
@@ -86,6 +102,13 @@ public final class GpuCheckedAutoFrontier {
             }
             GpuTlaCheckedFrontier.init(maxStates, encoded.roots.length,
                     encoded.heap.length + ir.constantHeap().length, ir, plan, semanticDescriptor);
+            if (finiteDomain != null) {
+                if (finiteDictionary != null) {
+                    GPUCheckedKernel.finiteStateDomainConfigure(finiteDictionary.heap, finiteDictionary.roots,
+                            finiteDictionary.starts);
+                }
+                System.out.println(finiteDomain.describe(finiteDictionary != null));
+            }
             GpuTlaCheckedFrontier.configureSemanticChecks(tool, plan, null, liveCheck, ir, semanticDescriptor);
             GpuTlaCheckedFrontier.loadInitial(encoded, state, ir);
             GpuCheckedSemanticRuntime.activate();

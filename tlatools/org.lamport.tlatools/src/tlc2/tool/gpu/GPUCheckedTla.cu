@@ -944,6 +944,22 @@ static size_t gSemanticVisitedAllocatedBytes = 0;
 static int gSemanticVisitedAllocations = 0;
 static int gSemanticVisitedFailAfter = -1;
 __device__ int dSemanticIdentityMode = 0;
+struct FiniteStateDictionary {
+    const long long* heap;
+    const int* roots;
+    const int* starts;
+    int variables;
+};
+__device__ FiniteStateDictionary dFiniteStateDictionary;
+struct FiniteStateDomainFailure {
+    int variable;
+    int roots[128];
+};
+__device__ FiniteStateDomainFailure dFiniteStateDomainFailure;
+static long long* gFiniteStateHeap = NULL;
+static int* gFiniteStateRoots = NULL;
+static int* gFiniteStateStarts = NULL;
+static bool gpuSegmentReportFiniteStateFailure(int heapTop);
 __device__ bool dLegacy64KeyOnly = false;
 constexpr int fingerprintOrderCacheSlots = 4096;
 constexpr int fingerprintOrderCacheEntries = 32;
@@ -1042,7 +1058,7 @@ __device__ bool dResumableVisitedProbe = false;
 #ifdef TLC_VISITED_DIAGNOSTICS
 struct VisitedProbeCounters {
     unsigned long long earlyHits, probes, cas, resumed, resumedPastSlot;
-    unsigned long long stagedEdges, targetFingerprints, sourceFingerprints;
+    unsigned long long stagedEdges, targetFingerprints, sourceFingerprints, searches, maxProbe;
 };
 __device__ VisitedProbeCounters dVisitedProbeCounters;
 #endif
@@ -1513,8 +1529,7 @@ __host__ __device__ unsigned long long gpuTlaFingerprint(const GpuTlaValueRef v)
 }
 
 __device__ __forceinline__ bool gpuTlaLeafFingerprint(
-        const GpuTlaValueRef v, unsigned long long* out) {
-    const long long h = gpuTlaHeader(v);
+        const GpuTlaValueRef v, long long h, unsigned long long* out) {
     const int tag = gpuTlaTag(h);
     unsigned long long fp = gpuTlaMix64(gpuTlaTagSalt(tag) ^ (unsigned long long) h);
     switch (tag) {
@@ -1541,6 +1556,11 @@ __device__ __forceinline__ bool gpuTlaLeafFingerprint(
     default:
         return false;
     }
+}
+
+__device__ __forceinline__ bool gpuTlaLeafFingerprint(
+        const GpuTlaValueRef v, unsigned long long* out) {
+    return gpuTlaLeafFingerprint(v, gpuTlaHeader(v), out);
 }
 
 __device__ __noinline__ bool gpuTlaShallowFingerprint(
@@ -2834,11 +2854,6 @@ __device__ int gpuTlaCopyNarrowIntegerSet(const long long* heap, const Offset* e
     return unique;
 }
 
-__device__ __forceinline__ bool gpuTlaIsScalarSetTag(int tag) {
-    return tag == GPU_TLA_TAG_INT || tag == GPU_TLA_TAG_INTERVAL || tag == GPU_TLA_TAG_BOOL
-            || tag == GPU_TLA_TAG_MODEL || tag == GPU_TLA_TAG_STRING;
-}
-
 template<typename Offset>
 __device__ int gpuTlaCopyBooleanSet(const long long* heap, const Offset* elems, int count,
         long long* output) {
@@ -2882,36 +2897,85 @@ __device__ __forceinline__ bool gpuTlaScalarSetMemberMatches(const long long* he
     return true;
 }
 
+template<int Tag>
+__device__ __noinline__ bool gpuTlaGrowScalarTable(const long long* heap, const long long* output,
+        int unique, int*& slots, int& capacity, NewLegacyExpansionLease& lease) {
+    NewLegacyExpansionLease next;
+    const int nextCapacity = capacity * 2;
+    if (!next.acquire(nextCapacity)) {
+        NEW_LEGACY_DIAGNOSTIC(atomicAdd(&dNewLegacyTableCounters.growFailures, 1ULL));
+        return false;
+    }
+    lease.replace(next);
+    capacity = nextCapacity;
+    slots = reinterpret_cast<int*>(lease.storage);
+    const unsigned mask = capacity - 1;
+    for (int i = 0; i < capacity; ++i) slots[i] = -1;
+    for (int i = 0; i < unique; ++i) {
+        const auto key = gpuTlaScalarSetMemberKey<Tag>(heap, (int)output[i]);
+        unsigned bucket = (unsigned)gpuTlaMix64(key) & mask;
+        while (slots[bucket] >= 0) bucket = (bucket + 1) & mask;
+        slots[bucket] = i;
+    }
+    NEW_LEGACY_DIAGNOSTIC(atomicAdd(&dNewLegacyTableCounters.grows, 1ULL));
+    return true;
+}
+
 // The table stores ordinals in the compact output, so every probe can compare
 // the original scalar encoding without a second key array.
 template<int Tag, typename Offset>
 __device__ __noinline__ int gpuTlaCopyScalarSetWithTable(const long long* heap, const Offset* elems,
         int count, long long* output) {
-    int slots[NEW_LEGACY_SET_SLOTS];
+    int localSlots[NEW_LEGACY_SET_SLOTS];
+    int* slots = localSlots;
+    NewLegacyExpansionLease lease;
+    bool canGrow = true;
+    NEW_LEGACY_DIAGNOSTIC({
+        atomicAdd(&dNewLegacyTableCounters.tables, 1ULL);
+        atomicAdd(&dNewLegacyTableCounters.physical[newLegacySizeBucket(count)], 1ULL);
+    });
     int capacity = 2;
     while (capacity < 2 * count && capacity < NEW_LEGACY_SET_SLOTS) capacity *= 2;
     for (int i = 0; i < capacity; ++i) slots[i] = -1;
-    const unsigned mask = capacity - 1;
     int unique = 0;
     for (int i = 0; i < count; ++i) {
         const int reference = (int)elems[i];
         if (gpuTlaTag(heap[reference]) != Tag) return -1;
         const auto key = gpuTlaScalarSetMemberKey<Tag>(heap, reference);
         bool duplicate = false;
-        if (unique < capacity / 2) {
-            unsigned bucket = (unsigned)gpuTlaMix64(key) & mask;
-            // Each occupied slot denotes a distinct member, so an empty
-            // bucket is always reachable while the table is in use.
-            while (slots[bucket] >= 0) {
-                if (gpuTlaScalarSetMemberMatches<Tag>(heap, (int)output[slots[bucket]], reference, key)) {
-                    duplicate = true;
-                    break;
-                }
-                bucket = (bucket + 1) & mask;
+        unsigned bucket = (unsigned)gpuTlaMix64(key) & (capacity - 1);
+#ifdef TLC_NEW_LEGACY_DIAGNOSTICS
+        unsigned long long probes = 1;
+#endif
+        while (slots[bucket] >= 0) {
+            if (gpuTlaScalarSetMemberMatches<Tag>(heap, (int)output[slots[bucket]], reference, key)) {
+                duplicate = true;
+                break;
             }
-            if (!duplicate) slots[bucket] = unique;
-        } else {
+            bucket = (bucket + 1) & (capacity - 1);
+            NEW_LEGACY_DIAGNOSTIC(++probes);
+        }
+        if (!duplicate && unique >= capacity / 2 && canGrow) {
+            canGrow = gpuTlaGrowScalarTable<Tag>(heap, output, unique, slots, capacity, lease);
+            if (canGrow) {
+                bucket = (unsigned)gpuTlaMix64(key) & (capacity - 1);
+                NEW_LEGACY_DIAGNOSTIC(++probes);
+                while (slots[bucket] >= 0) {
+                    bucket = (bucket + 1) & (capacity - 1);
+                    NEW_LEGACY_DIAGNOSTIC(++probes);
+                }
+            }
+        }
+        NEW_LEGACY_DIAGNOSTIC({
+            atomicAdd(&dNewLegacyTableCounters.probes, probes);
+            atomicAdd(&dNewLegacyTableCounters.searches, 1ULL);
+            atomicMax(&dNewLegacyTableCounters.maxProbe, probes);
+        });
+        if (!duplicate && unique < capacity / 2) slots[bucket] = unique;
+        else if (!duplicate) {
+            NEW_LEGACY_DIAGNOSTIC(atomicAdd(&dNewLegacyTableCounters.fallbacks, 1ULL));
             for (int j = 0; j < unique; ++j) {
+                NEW_LEGACY_DIAGNOSTIC(atomicAdd(&dNewLegacyTableCounters.comparisons, 1ULL));
                 if (gpuTlaScalarSetMemberMatches<Tag>(heap, (int)output[j], reference, key)) {
                     duplicate = true;
                     break;
@@ -2920,6 +2984,10 @@ __device__ __noinline__ int gpuTlaCopyScalarSetWithTable(const long long* heap, 
         }
         if (!duplicate) output[unique++] = reference;
     }
+    NEW_LEGACY_DIAGNOSTIC({
+        atomicAdd(&dNewLegacyTableCounters.distinct[newLegacySizeBucket(unique)], 1ULL);
+        atomicMax(&dNewLegacyTableCounters.maxDistinct, (unsigned long long)unique);
+    });
     return unique;
 }
 
@@ -2946,13 +3014,97 @@ __device__ int gpuTlaCopyDistinctScalarSet(const long long* heap, const Offset* 
     }
 }
 
-__device__ int gpuTlaHomogeneousScalarTag(const long long* heap, const long long* elems, int count) {
-    const int tag = gpuTlaTag(heap[elems[0]]);
-    if (!gpuTlaIsScalarSetTag(tag)) return -1;
-    for (int i = 1; i < count; ++i) {
-        if (gpuTlaTag(heap[elems[i]]) != tag) return -1;
+// A null output counts distinct members without allocating another heap object.
+template<typename Offset>
+__device__ __noinline__ int gpuTlaDistinctSetWithTable(const long long* heap, const Offset* elems,
+        int count, long long* output) {
+    NewLegacySetSlot localSlots[NEW_LEGACY_SET_SLOTS];
+    NewLegacySetSlot* slots = localSlots;
+    NewLegacyExpansionLease lease;
+    bool canGrow = true;
+    NEW_LEGACY_DIAGNOSTIC({
+        atomicAdd(&dNewLegacyTableCounters.tables, 1ULL);
+        atomicAdd(&dNewLegacyTableCounters.physical[newLegacySizeBucket(count)], 1ULL);
+    });
+    int capacity = 4;
+    while (capacity < 2 * count && capacity < NEW_LEGACY_SET_SLOTS) capacity *= 2;
+    for (int i = 0; i < capacity; ++i) slots[i].ordinal = -1;
+    int unique = 0;
+    for (int i = 0; i < count; ++i) {
+        const GpuTlaValueRef candidate{heap, (int)elems[i]};
+        bool duplicate = false;
+        const unsigned signature = (unsigned)newLegacyChildFingerprint(candidate, nullptr, 0);
+        unsigned bucket = signature & (capacity - 1);
+#ifdef TLC_NEW_LEGACY_DIAGNOSTICS
+        unsigned long long probes = 1;
+#endif
+        while (slots[bucket].ordinal >= 0) {
+            if (slots[bucket].signature == signature
+                    && newLegacyEqual(candidate, {heap, (int)elems[slots[bucket].ordinal]})) {
+                duplicate = true;
+                break;
+            }
+            bucket = (bucket + 1) & (capacity - 1);
+            NEW_LEGACY_DIAGNOSTIC(++probes);
+        }
+        if (!duplicate && unique >= capacity / 2 && canGrow) {
+            canGrow = newLegacyGrowTable(slots, capacity, lease);
+            if (canGrow) {
+                bucket = signature & (capacity - 1);
+                NEW_LEGACY_DIAGNOSTIC(++probes);
+                while (slots[bucket].ordinal >= 0) {
+                    bucket = (bucket + 1) & (capacity - 1);
+                    NEW_LEGACY_DIAGNOSTIC(++probes);
+                }
+            }
+        }
+        NEW_LEGACY_DIAGNOSTIC({
+            atomicAdd(&dNewLegacyTableCounters.probes, probes);
+            atomicAdd(&dNewLegacyTableCounters.searches, 1ULL);
+            atomicMax(&dNewLegacyTableCounters.maxProbe, probes);
+        });
+        if (!duplicate && unique < capacity / 2) slots[bucket] = {signature, i};
+        else if (!duplicate) {
+            NEW_LEGACY_DIAGNOSTIC(atomicAdd(&dNewLegacyTableCounters.fallbacks, 1ULL));
+            const int limit = output ? unique : i;
+            for (int j = 0; j < limit; ++j) {
+                NEW_LEGACY_DIAGNOSTIC(atomicAdd(&dNewLegacyTableCounters.comparisons, 1ULL));
+                const int existing = (int)(output ? output[j] : elems[j]);
+                if (newLegacyEqual(candidate, {heap, existing})) {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if (!duplicate) {
+            if (output) output[unique] = candidate.offset;
+            ++unique;
+        }
     }
-    return tag;
+    NEW_LEGACY_DIAGNOSTIC({
+        atomicAdd(&dNewLegacyTableCounters.distinct[newLegacySizeBucket(unique)], 1ULL);
+        atomicMax(&dNewLegacyTableCounters.maxDistinct, (unsigned long long)unique);
+    });
+    return unique;
+}
+
+template<typename Offset>
+__device__ int gpuTlaDistinctSet(const long long* heap, const Offset* elems, int count,
+        long long* output) {
+    if (output) {
+        const int scalarCount = gpuTlaCopyDistinctScalarSet(heap, elems, count, output);
+        if (scalarCount >= 0) return scalarCount;
+    }
+    if (count == 2) {
+        const bool equal = newLegacyEqual({heap, (int)elems[0]}, {heap, (int)elems[1]});
+        if (output) {
+            output[0] = elems[0];
+            if (!equal) output[1] = elems[1];
+        }
+        return equal ? 1 : 2;
+    }
+    // Scalar construction may have written a prefix. Restart from the original input.
+    return gpuTlaDistinctSetWithTable(heap, elems, count, output);
 }
 
 __device__ __forceinline__ unsigned gpuTlaProvenUniqueSetAux() {
@@ -2974,7 +3126,7 @@ __device__ bool gpuTlaAllocSetEnum(long long* heap, int* heapTop, int heapWords,
     int unique = -1;
     if (count > 1 && construction == GpuTlaSetConstruction::Literal
             && dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
-        unique = gpuTlaCopyDistinctScalarSet(heap, elems, count, heap + off + 1);
+        unique = gpuTlaDistinctSet(heap, elems, count, heap + off + 1);
     }
     if (unique >= 0) {
         heap[off] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, unique, GPU_TLA_SET_UNIQUE);
@@ -2989,13 +3141,14 @@ __device__ bool gpuTlaAllocSetEnum(long long* heap, int* heapTop, int heapWords,
     return true;
 }
 
-__device__ __noinline__ bool gpuTlaCopyScalarDomain(long long* heap, int* heapTop, int heapWords,
+__device__ __noinline__ bool gpuTlaCopyDistinctDomain(long long* heap, int* heapTop, int heapWords,
         GpuTlaValueRef* domain, int count) {
-    const auto* elems = domain->heap + domain->offset + 1;
-    if (gpuTlaHomogeneousScalarTag(domain->heap, elems, count) < 0) return true;
+    // The evaluator uses one heap with offsets shared by constants, inputs and new values.
+    if (domain->heap != heap) return false;
+    const auto* elems = heap + domain->offset + 1;
     int offset = -1;
     if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + count, &offset)) return false;
-    const int unique = gpuTlaCopyDistinctScalarSet(domain->heap, elems, count, heap + offset + 1);
+    const int unique = gpuTlaDistinctSet(heap, elems, count, heap + offset + 1);
     heap[offset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, unique, GPU_TLA_SET_UNIQUE);
     *domain = {heap, offset};
     return true;
@@ -3008,9 +3161,7 @@ __device__ __forceinline__ bool gpuTlaPrepareSetDomain(long long* heap, int* hea
     const int count = gpuTlaArity(header);
     if (gpuTlaTag(header) != GPU_TLA_TAG_SET_ENUM || count < 2
             || (gpuTlaAux(header) & GPU_TLA_SET_UNIQUE) != 0) return true;
-    const int tag = gpuTlaTag(gpuTlaHeader(gpuTlaChild(*domain, 0)));
-    if (!gpuTlaIsScalarSetTag(tag)) return true;
-    return gpuTlaCopyScalarDomain(heap, heapTop, heapWords, domain, count);
+    return gpuTlaCopyDistinctDomain(heap, heapTop, heapWords, domain, count);
 }
 
 __device__ bool gpuTlaAllocTuple(long long* heap, int* heapTop, int heapWords, const int* elems, int count,
@@ -3345,9 +3496,27 @@ __device__ bool gpuTlaRecordAppend(long long* heap, int* heapTop, int heapWords,
     return true;
 }
 
+__device__ __noinline__ bool gpuTlaExplicitFunctionSelectField(
+        GpuTlaValueRef function, int arity, long long fieldId, GpuTlaValueRef* out) {
+    for (int i = 0; i < arity; ++i) {
+        const auto key = gpuTlaChild(function, i);
+        if (gpuTlaTag(gpuTlaHeader(key)) == GPU_TLA_TAG_STRING && gpuTlaPayload(key, 0) == fieldId) {
+            *out = gpuTlaChild(function, arity + i);
+            return true;
+        }
+    }
+    return false;
+}
+
 __device__ bool gpuTlaRecordSelectByField(const GpuTlaValueRef record, long long fieldId, GpuTlaValueRef* out) {
-    if (gpuTlaTag(gpuTlaHeader(record)) != GPU_TLA_TAG_RECORD) return false;
-    const int arity = gpuTlaArity(gpuTlaHeader(record));
+    const auto header = gpuTlaHeader(record);
+    const int arity = gpuTlaArity(header);
+    const int tag = gpuTlaTag(header);
+    if (tag != GPU_TLA_TAG_RECORD) {
+        return tag == GPU_TLA_TAG_FCN_RCD && gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_EXPLICIT
+                && dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64
+                && gpuTlaExplicitFunctionSelectField(record, arity, fieldId, out);
+    }
     for (int i = 0; i < arity; i++) {
         if (gpuTlaPayload(record, i) == fieldId) {
             out->heap = record.heap;
@@ -3612,6 +3781,17 @@ __device__ bool gpuTlaEnumSize(const GpuTlaValueRef setRef, int* outSize) {
     return false;
 }
 
+__device__ bool gpuTlaSetCardinality(const GpuTlaValueRef set, int* size) {
+    if (!gpuTlaEnumSize(set, size)) return false;
+    const auto header = gpuTlaHeader(set);
+    if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64 && *size > 1
+            && gpuTlaTag(header) == GPU_TLA_TAG_SET_ENUM
+            && (gpuTlaAux(header) & GPU_TLA_SET_UNIQUE) == 0) {
+        *size = gpuTlaDistinctSet(set.heap, set.heap + set.offset + 1, *size, nullptr);
+    }
+    return true;
+}
+
 __device__ bool gpuTlaSetContainsInt(const GpuTlaValueRef setRef, int value) {
     const int tag = gpuTlaTag(gpuTlaHeader(setRef));
     if (tag == GPU_TLA_TAG_INTERVAL) {
@@ -3676,6 +3856,28 @@ __device__ __forceinline__ bool gpuTlaFunctionRangeMember(
     return gpuTlaMember(value, range);
 }
 
+__device__ bool gpuTlaExplicitSetContainsField(GpuTlaValueRef domain, long long fieldId) {
+    for (int i = 0, count = gpuTlaArity(gpuTlaHeader(domain)); i < count; ++i) {
+        const auto key = gpuTlaChild(domain, i);
+        if (gpuTlaTag(gpuTlaHeader(key)) == GPU_TLA_TAG_STRING && gpuTlaPayload(key, 0) == fieldId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<bool PowersetRange>
+__device__ __noinline__ bool gpuTlaRecordInFunctionSet(GpuTlaValueRef record, int arity,
+        GpuTlaValueRef domain, GpuTlaValueRef range) {
+    if (arity == 0) return true;
+    if (gpuTlaTag(gpuTlaHeader(domain)) != GPU_TLA_TAG_SET_ENUM) return false;
+    for (int i = 0; i < arity; ++i) {
+        if (!gpuTlaExplicitSetContainsField(domain, gpuTlaPayload(record, i))
+                || !gpuTlaFunctionRangeMember<PowersetRange>(gpuTlaChild(record, arity + i), range)) return false;
+    }
+    return true;
+}
+
 template<bool PowersetRange = false>
 __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
         const GpuTlaValueRef domainSet, const GpuTlaValueRef rangeSet) {
@@ -3683,7 +3885,7 @@ __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
     const int tag = gpuTlaTag(header);
     const int arity = gpuTlaArity(header);
     int domainSize = 0;
-    if (!gpuTlaEnumSize(domainSet, &domainSize) || domainSize != arity) return false;
+    if (!gpuTlaSetCardinality(domainSet, &domainSize) || domainSize != arity) return false;
 
     if (tag == GPU_TLA_TAG_TUPLE) {
         for (int i = 0; i < arity; i++) {
@@ -3691,6 +3893,9 @@ __device__ bool gpuTlaFunctionInSet(const GpuTlaValueRef function,
                     || !gpuTlaFunctionRangeMember<PowersetRange>(gpuTlaChild(function, i), rangeSet)) return false;
         }
         return true;
+    }
+    if (tag == GPU_TLA_TAG_RECORD && dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+        return gpuTlaRecordInFunctionSet<PowersetRange>(function, arity, domainSet, rangeSet);
     }
     if (tag != GPU_TLA_TAG_FCN_RCD) return false;
 
@@ -3980,7 +4185,8 @@ __device__ __noinline__ void gpuTlaCopyCallLocals(long long* destination, const 
 __device__ __noinline__ int gpuTlaEvalIrDevice(const long long* program, int programLen, long long* heap,
         const long long* currentRoots, const long long* nextRoots, int varCount,
         long long* localRoots, int localCount,
-        long long* outBool, long long* outOffset, long long* outFingerprint, int* heapTop, int heapWords)
+        long long* outBool, long long* outOffset, long long* outFingerprint, int* heapTop, int heapWords,
+        bool requireValue = false)
 #include "GPUCheckedTlaEvalBody.cuh"
 #undef GPU_TLA_EVAL_CALLS
 
@@ -3988,7 +4194,8 @@ __device__ __noinline__ int gpuTlaEvalIrDevice(const long long* program, int pro
 __device__ __noinline__ int gpuTlaEvalIrCallsDevice(const long long* program, int programLen, long long* heap,
         const long long* currentRoots, const long long* nextRoots, int varCount,
         long long* localRoots, int localCount, int copiedLocalCount,
-        long long* outBool, long long* outOffset, long long* outFingerprint, int* heapTop, int heapWords)
+        long long* outBool, long long* outOffset, long long* outFingerprint, int* heapTop, int heapWords,
+        bool requireValue = false)
 #include "GPUCheckedTlaEvalBody.cuh"
 #undef GPU_TLA_EVAL_CALLS
 
@@ -3998,11 +4205,11 @@ __device__ __forceinline__ int gpuTlaEvalIrDevice(const long long* program, int 
         const long long* currentRoots, const long long* nextRoots, int varCount,
         long long* localRoots, int localCount,
         long long* outBool, long long* outOffset, long long* outFingerprint, int* heapTop, int heapWords,
-        int localPrefix = 64) {
+        int localPrefix = 64, bool requireValue = false) {
     if constexpr (HasCalls) return gpuTlaEvalIrCallsDevice(program, programLen, heap, currentRoots, nextRoots,
             varCount, localRoots, localCount, localPrefix < localCount ? localPrefix : localCount,
-            outBool, outOffset, outFingerprint, heapTop, heapWords);
-    else return gpuTlaEvalIrDevice(program, programLen, heap, currentRoots, nextRoots, varCount, localRoots, localCount, outBool, outOffset, outFingerprint, heapTop, heapWords);
+            outBool, outOffset, outFingerprint, heapTop, heapWords, requireValue);
+    else return gpuTlaEvalIrDevice(program, programLen, heap, currentRoots, nextRoots, varCount, localRoots, localCount, outBool, outOffset, outFingerprint, heapTop, heapWords, requireValue);
 }
 
 template<bool HasCalls = false>
@@ -4094,7 +4301,8 @@ __device__ unsigned long long gpuTlaStateFingerprint32(const long long* heap, co
 template<bool HasCalls = false>
 __device__ int gpuTlaEvalExprRef(const long long* exprProgram, const long long* exprStarts, const long long* exprLens,
         int exprIndex, long long* heap, const long long* currentRoots, const long long* nextRoots,
-        int varCount, long long* localRoots, int localCount, long long* outOffset, long long* outBool, int* heapTop, int heapWords) {
+        int varCount, long long* localRoots, int localCount, long long* outOffset, long long* outBool, int* heapTop, int heapWords,
+        bool requireValue = false) {
     const int start = (int) exprStarts[exprIndex];
     const unsigned long long descriptor = exprLens[exprIndex];
     const int len = (int) descriptor;
@@ -4104,12 +4312,12 @@ __device__ int gpuTlaEvalExprRef(const long long* exprProgram, const long long* 
                     & GPU_TLA_EXPR_LOCAL_PREFIX_MASK;
             const int localPrefix = encodedPrefix >= 1 && encodedPrefix <= 65 ? encodedPrefix - 1 : 64;
             return gpuTlaEvalIrDevice<true>(exprProgram + start, len, heap, currentRoots, nextRoots,
-                    varCount, localRoots, localCount, outBool, outOffset, NULL, heapTop, heapWords, localPrefix);
+                    varCount, localRoots, localCount, outBool, outOffset, NULL, heapTop, heapWords, localPrefix, requireValue);
         }
     }
     return gpuTlaEvalIrDevice<false>(exprProgram + start, len, heap, currentRoots, nextRoots, varCount,
             localRoots, localCount,
-            outBool, outOffset, NULL, heapTop, heapWords);
+            outBool, outOffset, NULL, heapTop, heapWords, 64, requireValue);
 }
 
 struct GpuTlaNestedCursor {
@@ -4319,7 +4527,8 @@ __device__ int gpuTlaNextBranchCandidate(const long long* relationTable, int rel
             long long boolOut = 0LL;
             const int evalStatus = gpuTlaEvalExprRef<HasCalls>(exprProgram, exprStarts, exprLens, expr, heap,
                     currentRoots, tempRoots, varCount, localRoots, 64,
-                    &valueOffset, &boolOut, heapTop, heapWords);
+                    &valueOffset, &boolOut, heapTop, heapWords,
+                        op == GPU_TLA_SUCC_ASSIGN);
             if (evalStatus != GPU_TLA_IR_STATUS_OK) return gpuTlaSuccStatusForEval(evalStatus);
             if (op == GPU_TLA_SUCC_ASSIGN) {
                 if (var < 0 || var >= varCount || valueOffset < 0) return GPU_TLA_SUCC_STATUS_BAD_PROGRAM;
@@ -4651,7 +4860,8 @@ __global__ void gpuTlaExpandSuccessorsKernel(const long long* branchTable, int b
                 long long valueOffset = -1LL;
                 long long boolOut = 0LL;
                 const int evalStatus = gpuTlaEvalExprRef<HasCalls>(exprProgram, exprStarts, exprLens, expr, heap,
-                        currentRoots, tempRoots, varCount, localRoots, 64, &valueOffset, &boolOut, heapTop, heapWords);
+                        currentRoots, tempRoots, varCount, localRoots, 64, &valueOffset, &boolOut, heapTop, heapWords,
+                        op == GPU_TLA_SUCC_ASSIGN);
                 if (evalStatus != GPU_TLA_IR_STATUS_OK) {
                     printf("generic expand eval failed: phase=apply branch=%d opIndex=%d succOp=%d var=%d expr=%d irStatus=%d offset=%lld bool=%lld\n",
                             b, i, op, var, expr, evalStatus, valueOffset, boolOut);
@@ -5327,7 +5537,49 @@ static cudaError_t initializeFingerprintTraversal(int stride, int slots, bool tr
     return error;
 }
 
+static NewLegacyExpansionPool* gNewLegacyExpansion = nullptr;
+
+#ifdef TLC_NEW_LEGACY_DIAGNOSTICS
+static void reportNewLegacyTableCounters() {
+    if (gSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+        NewLegacyTableCounters counters{};
+        if (cudaMemcpyFromSymbol(&counters, dNewLegacyTableCounters, sizeof(counters)) == cudaSuccess) {
+            fprintf(stderr, "NEW_LEGACY_TABLE tables=%llu grows=%llu growFailures=%llu nestedFailures=%llu"
+                    " fallbacks=%llu comparisons=%llu probes=%llu searches=%llu maxProbe=%llu"
+                    " maxDistinct=%llu activeLeases=%llu peakLeases=%llu peakScratchBytes=%llu\n",
+                    counters.tables, counters.grows, counters.growFailures, counters.nestedFailures,
+                    counters.fallbacks, counters.comparisons, counters.probes, counters.searches,
+                    counters.maxProbe, counters.maxDistinct, counters.activeLeases, counters.maxLeases,
+                    counters.maxBytes);
+            for (int i = 0; i < 12; ++i) {
+                fprintf(stderr, "NEW_LEGACY_SIZE bucket=%d physical=%llu distinct=%llu\n",
+                        i, counters.physical[i], counters.distinct[i]);
+            }
+        }
+    }
+}
+#endif
+
+static void freeFiniteStateDictionary() {
+    const FiniteStateDictionary empty{};
+    cudaMemcpyToSymbol(dFiniteStateDictionary, &empty, sizeof(empty));
+    if (gFiniteStateHeap) cudaFree(gFiniteStateHeap);
+    if (gFiniteStateRoots) cudaFree(gFiniteStateRoots);
+    if (gFiniteStateStarts) cudaFree(gFiniteStateStarts);
+    gFiniteStateHeap = NULL;
+    gFiniteStateRoots = NULL;
+    gFiniteStateStarts = NULL;
+}
+
 static void freeSemanticRuntime() {
+    if (gFiniteStateHeap) freeFiniteStateDictionary();
+
+    if (gNewLegacyExpansion) {
+        cudaFree(gNewLegacyExpansion);
+        gNewLegacyExpansion = nullptr;
+        cudaMemcpyToSymbol(dNewLegacyExpansion, &gNewLegacyExpansion, sizeof(gNewLegacyExpansion));
+    }
+
     if (gFingerprintSortWords || gPendingFingerprintTraversalTrace || gFingerprintSortStride) {
         int* empty = NULL;
         const int zero = 0;
@@ -5486,6 +5738,29 @@ static cudaError_t initializeSemanticRuntime() {
     SemanticVisitedLayout layout;
     if (!gSemanticIdentityConfigured || !semanticVisitedLayoutBytes(gGenericHashCapacity,
             gSemanticPendingPageShift, gSemanticIdentityMode, &layout)) return cudaErrorInvalidValue;
+    if (gSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+        const size_t bytes = sizeof(NewLegacyExpansionPool);
+        auto status = cudaMalloc(&gNewLegacyExpansion, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+        } else {
+            if (status != cudaSuccess) return status;
+            status = cudaMemset(gNewLegacyExpansion, 0, bytes);
+            if (status != cudaSuccess) return status;
+            status = cudaMemcpyToSymbol(dNewLegacyExpansion, &gNewLegacyExpansion, sizeof(gNewLegacyExpansion));
+            if (status != cudaSuccess) return status;
+        }
+    }
+#ifdef TLC_NEW_LEGACY_DIAGNOSTICS
+    const NewLegacyTableCounters tableCounters{};
+    auto diagnosticsError = cudaMemcpyToSymbol(dNewLegacyTableCounters, &tableCounters, sizeof(tableCounters));
+    if (diagnosticsError != cudaSuccess) return diagnosticsError;
+#endif
+#ifdef TLC_VISITED_DIAGNOSTICS
+    const VisitedProbeCounters visitedCounters{};
+    auto visitedDiagnosticsError = cudaMemcpyToSymbol(dVisitedProbeCounters, &visitedCounters, sizeof(visitedCounters));
+    if (visitedDiagnosticsError != cudaSuccess) return visitedDiagnosticsError;
+#endif
     const bool hasDigest = layout.digestBytes != 0;
     const char* hooks = getenv("TLC_GPU_CHECKED_TEST_HOOKS");
     const char* fail = getenv("TLC_GPU_CHECKED_TEST_VISITED_ALLOC_FAIL_AFTER");
@@ -5822,6 +6097,9 @@ static bool genericResidentEnsureProgram(JNIEnv* env,
     const bool sourceScheduling = gSemanticPendingEnabled && !gGpuCaptureEdges
             && gSemanticViewMode == 0 && gSemanticPendingPermutationCount == 1
             && checkedOptionEnabled("TLC_GPU_CHECKED_SOURCE_SCHEDULING");
+    if (gSemanticPendingEnabled && getenv("TLC_GPU_CHECKED_SOURCE_SCHEDULING") != nullptr) {
+        fprintf(stderr, "GPU source scheduling: %s\n", sourceScheduling ? "enabled" : "disabled");
+    }
     gGenericEnumParts = 1;
     int splitExpressions = 0;
     if (err == cudaSuccess && gGenericGpuSegmented) {
@@ -6077,13 +6355,14 @@ __device__ int semanticResumeSingleFingerprintProbe(unsigned long long key, unsi
 #ifdef TLC_VISITED_DIAGNOSTICS
     bool contended = false;
     const int firstProbe = probe;
+    unsigned long long probes = 0, cas = 0;
 #endif
     while (!done && probe < dSemanticVisitedCapacity) {
         const int slot = (int)((hash + (unsigned long long)probe)
                 & (unsigned long long)(dSemanticVisitedCapacity - 1));
         cuda::atomic_ref<int, cuda::thread_scope_device> idSlot(*semanticVisitedIdSlot(slot));
 #ifdef TLC_VISITED_DIAGNOSTICS
-        atomicAdd(&dVisitedProbeCounters.probes, 1ULL);
+        ++probes;
 #endif
         int id = tryRememberedSlot ? 0 : idSlot.load(cuda::memory_order_acquire);
         tryRememberedSlot = false;
@@ -6102,7 +6381,7 @@ __device__ int semanticResumeSingleFingerprintProbe(unsigned long long key, unsi
                 done = true;
             } else {
 #ifdef TLC_VISITED_DIAGNOSTICS
-                atomicAdd(&dVisitedProbeCounters.cas, 1ULL);
+                ++cas;
 #endif
                 if (idSlot.compare_exchange_strong(id, -1,
                         cuda::memory_order_relaxed, cuda::memory_order_relaxed)) {
@@ -6124,6 +6403,12 @@ __device__ int semanticResumeSingleFingerprintProbe(unsigned long long key, unsi
         }
         // The reserving lane publishes before contenders retry the loop.
     }
+#ifdef TLC_VISITED_DIAGNOSTICS
+    atomicAdd(&dVisitedProbeCounters.probes, probes);
+    atomicAdd(&dVisitedProbeCounters.searches, 1ULL);
+    atomicMax(&dVisitedProbeCounters.maxProbe, (unsigned long long)firstProbe + probes);
+    if (cas) atomicAdd(&dVisitedProbeCounters.cas, cas);
+#endif
     if constexpr (Insert) {
         if (result < 0) atomicExch(overflow, 1);
 #ifdef TLC_VISITED_DIAGNOSTICS
@@ -6369,6 +6654,39 @@ __device__ bool normalizedState64(const long long* heap, const Root* roots,
     return true;
 }
 
+template<typename Root>
+__device__ __noinline__ bool gpuTlaFiniteStateKey(const long long* heap, const Root* roots,
+        int variables, unsigned long long* result) {
+    const auto plan = dFiniteStateDictionary;
+    if (plan.variables != variables) return false;
+    unsigned long long code = 0;
+    for (int v = 0; v < variables; ++v) {
+        const int first = plan.starts[v], end = plan.starts[v + 1];
+        const GpuTlaValueRef value{heap, (int) roots[v]};
+        int entry = first;
+        while (entry < end && !newLegacyEqual(value, {plan.heap, plan.roots[entry]})) ++entry;
+        if (entry == end) {
+            if (atomicCAS(&dFiniteStateDomainFailure.variable, -1, v) == -1) {
+                for (int i = 0; i < variables; ++i) dFiniteStateDomainFailure.roots[i] = (int) roots[i];
+                printf("GPU finite state domain violation variable=%d root=%lld header=%016llx\n",
+                        v, (long long) roots[v], (unsigned long long) gpuTlaHeader(value));
+            }
+            return false;
+        }
+        code = code * (end - first) + (entry - first);
+    }
+    *result = gpuTlaMix64(code);
+    return true;
+}
+
+template<typename Root>
+__device__ __forceinline__ bool gpuTlaNewLegacyIdentityKey(const long long* heap, const Root* roots,
+        int variables, unsigned long long* result) {
+    if (dFiniteStateDictionary.heap != NULL) return gpuTlaFiniteStateKey(heap, roots, variables, result);
+    *result = gpuTlaNewLegacyStateFingerprint(heap, roots, variables);
+    return true;
+}
+
 template<bool HasView, bool HasCalls = false>
 __device__ bool checkedStateFingerprint(const long long* heap,
         const long long* roots, int varCount, unsigned long long* fp,
@@ -6380,8 +6698,7 @@ __device__ bool checkedStateFingerprint(const long long* heap,
     }
     if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
         if constexpr (HasView) return false;
-        *fp = gpuTlaNewLegacyStateFingerprint(heap, roots, varCount);
-        return true;
+        return gpuTlaNewLegacyIdentityKey(heap, roots, varCount, fp);
     }
     if (dSemanticIdentityMode == 1) {
         if constexpr (HasView) return false;
@@ -6407,8 +6724,7 @@ __device__ bool checkedStateFingerprint32(const long long* heap,
     }
     if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
         if constexpr (HasView) return false;
-        *fp = gpuTlaNewLegacyStateFingerprint(heap, roots, varCount);
-        return true;
+        return gpuTlaNewLegacyIdentityKey(heap, roots, varCount, fp);
     }
     if (dSemanticIdentityMode == 1) {
         if constexpr (HasView) return false;
@@ -7296,9 +7612,15 @@ __device__ int genericCheckedStageExplicitEdge(
 #ifdef TLC_VISITED_DIAGNOSTICS
         atomicAdd(&dVisitedProbeCounters.targetFingerprints, 1ULL);
 #endif
-        targetFp = dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64
-                ? gpuTlaNewLegacyStateFingerprint(heap, nextRoots, varCount)
-                : gpuTlaStateFingerprint(heap, nextRoots, varCount);
+        if (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64) {
+            if (!gpuTlaNewLegacyIdentityKey(heap, nextRoots, varCount, &targetFp)) {
+                atomicCAS(statusOut, GPU_TLA_SUCC_STATUS_OK, GPU_TLA_SUCC_STATUS_BAD_PROGRAM);
+                *inserted = false;
+                return -1;
+            }
+        } else {
+            targetFp = gpuTlaStateFingerprint(heap, nextRoots, varCount);
+        }
         targetHash = gpuTlaMix64(targetFp);
         targetId = semanticResumeSingleFingerprintProbe<false>(targetFp, targetHash, targetProbe, overflow, inserted);
 #ifdef TLC_VISITED_DIAGNOSTICS
@@ -7865,7 +8187,8 @@ __global__ void genericResidentStepKernel(const long long* branchTable, int bran
                     else boolOut = reusableResults[reusable];
                 } else {
                     evalStatus = gpuTlaEvalExprRef<HasCalls>(exprProgram, exprStarts, exprLens, expr, heap,
-                            currentRoots, tempRoots, varCount, localRoots, 64, &valueOffset, &boolOut, heapTop, heapWords);
+                            currentRoots, tempRoots, varCount, localRoots, 64, &valueOffset, &boolOut, heapTop, heapWords,
+                        op == GPU_TLA_SUCC_ASSIGN);
                     if (reusable >= 0 && evalStatus == GPU_TLA_IR_STATUS_OK) {
                         reusableResults[reusable] = op == GPU_TLA_SUCC_ASSIGN ? valueOffset : boolOut;
                         evaluated |= 1U << reusable;
@@ -8770,7 +9093,8 @@ __global__ void genericResidentGraphStepKernel(const long long* branchTable, int
                 long long valueOffset = -1LL;
                 long long boolOut = 0LL;
                 const int evalStatus = gpuTlaEvalExprRef<HasCalls>(exprProgram, exprStarts, exprLens, expr, heap,
-                        currentRoots, tempRoots, varCount, localRoots, 64, &valueOffset, &boolOut, heapTop, heapWords);
+                        currentRoots, tempRoots, varCount, localRoots, 64, &valueOffset, &boolOut, heapTop, heapWords,
+                        op == GPU_TLA_SUCC_ASSIGN);
                 if (evalStatus != GPU_TLA_IR_STATUS_OK) {
                     if (gpuTlaPublishEvalStatus(statusOut, evalStatus) == GPU_TLA_SUCC_STATUS_OK) {
                         printf("generic resident eval failed: phase=apply state=%d branch=%d opIndex=%d succOp=%d var=%d expr=%d irStatus=%d offset=%lld bool=%lld\n",
@@ -9475,6 +9799,54 @@ JNIEXPORT jint JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticVisitedLayout
 }
 
 extern "C"
+JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_finiteStateDomainConfigure(
+        JNIEnv* env, jclass, jlongArray heap, jintArray roots, jintArray starts) {
+    if (!heap || !roots || !starts || gSemanticIdentityMode != GPU_IDENTITY_NEW_LEGACY64
+            || !gGenericHeap || gSemanticIdentityStarted || gFiniteStateHeap) {
+        gpuCsrCycleInvalid(env, "finite state plan requires a fresh mode 4 visited table");
+        return;
+    }
+    const int heapWords = env->GetArrayLength(heap), entries = env->GetArrayLength(roots);
+    const int variables = env->GetArrayLength(starts) - 1;
+    if (heapWords <= 0 || heapWords > 262144 || entries <= 0 || entries > 8192
+            || variables != gGenericVarCount || variables < 1 || variables > 128) {
+        gpuCsrCycleInvalid(env, "invalid finite state plan dimensions");
+        return;
+    }
+    std::vector<jlong> words(heapWords);
+    std::vector<jint> offsets(entries), bounds(variables + 1);
+    env->GetLongArrayRegion(heap, 0, heapWords, words.data());
+    env->GetIntArrayRegion(roots, 0, entries, offsets.data());
+    env->GetIntArrayRegion(starts, 0, variables + 1, bounds.data());
+    if (env->ExceptionCheck()) return;
+    bool valid = bounds[0] == 0 && bounds[variables] == entries;
+    for (int i = 0; i < variables; ++i) valid &= bounds[i] >= 0 && bounds[i] < bounds[i + 1]
+            && bounds[i + 1] <= entries && bounds[i + 1] - bounds[i] <= 64;
+    for (const int offset : offsets) valid &= offset >= 0 && offset < heapWords;
+    if (!valid) {
+        gpuCsrCycleInvalid(env, "invalid finite state plan offsets");
+        return;
+    }
+    cudaError_t error = cudaMalloc(&gFiniteStateHeap, heapWords * sizeof(jlong));
+    if (error == cudaSuccess) error = cudaMalloc(&gFiniteStateRoots, entries * sizeof(jint));
+    if (error == cudaSuccess) error = cudaMalloc(&gFiniteStateStarts, (variables + 1) * sizeof(jint));
+    if (error == cudaSuccess) error = cudaMemcpy(gFiniteStateHeap, words.data(),
+            heapWords * sizeof(jlong), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemcpy(gFiniteStateRoots, offsets.data(),
+            entries * sizeof(jint), cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) error = cudaMemcpy(gFiniteStateStarts, bounds.data(),
+            (variables + 1) * sizeof(jint), cudaMemcpyHostToDevice);
+    const FiniteStateDictionary plan{gFiniteStateHeap, gFiniteStateRoots, gFiniteStateStarts, variables};
+    const FiniteStateDomainFailure noFailure{-1, {}};
+    if (error == cudaSuccess) error = cudaMemcpyToSymbol(dFiniteStateDomainFailure, &noFailure, sizeof(noFailure));
+    if (error == cudaSuccess) error = cudaMemcpyToSymbol(dFiniteStateDictionary, &plan, sizeof(plan));
+    if (error != cudaSuccess) {
+        freeFiniteStateDictionary();
+        gpuCsrCycleInvalid(env, cudaGetErrorString(error));
+    }
+}
+
+extern "C"
 JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_semanticIdentityPrepare(
         JNIEnv* env, jclass, jint version, jint mode, jint layout) {
     if (version != 1 || !semanticIdentitySupported(mode) || layout != (semanticIdentitySingleKey(mode) ? 2 : 1)
@@ -9704,8 +10076,13 @@ genericResidentLoadInitialKernel<false><<<1, 1>>>(gGenericHeap, dRoots, rootsLen
     cudaFree(dRoots);
     env->ReleaseLongArrayElements(heapArray, hHeapJ, JNI_ABORT);
     env->ReleaseLongArrayElements(rootsArray, hRootsJ, JNI_ABORT);
-    if (loadLaunchErr == cudaSuccess && loadSyncErr == cudaSuccess
-            && gGenericHostCurrentSize == 0 && fingerprintTraversalFailed(env)) return;
+    if (loadLaunchErr == cudaSuccess && loadSyncErr == cudaSuccess && gGenericHostCurrentSize == 0) {
+        if (gpuSegmentReportFiniteStateFailure(initialTop)) {
+            gpuCsrCycleInvalid(env, "mode 4 initial state is outside the finite state dictionary");
+            return;
+        }
+        if (fingerprintTraversalFailed(env)) return;
+    }
     gGenericHostFrontierSize = gGenericHostCurrentSize;
     if (gGenericGpuSegmented) gGpuSegmentedDistinctCount = (unsigned long long) gGenericHostCurrentSize;
 }
@@ -9819,6 +10196,10 @@ genericGpuAppendInitialKernel<false><<<(stateCount + threads - 1) / threads, thr
     gTransferD2HControlBytes += 2U * sizeof(int);
     gTransferD2HCalls++;
     if (err != cudaSuccess || overflow != 0 || acceptedCount < 0 || acceptedCount > stateCount) {
+        if (err == cudaSuccess && gpuSegmentReportFiniteStateFailure(fixedPrefixWords + dynamicWords)) {
+            gpuCsrCycleInvalid(env, "mode 4 initial state is outside the finite state dictionary");
+            return NULL;
+        }
         if (err == cudaSuccess && fingerprintTraversalFailed(env)) return NULL;
         const int status = err == cudaSuccess ? GPU_TLA_SUCC_STATUS_CAPACITY_EXCEEDED : 1000 + (int) err;
         cudaMemcpy(gGenericStatus, &status, sizeof(int), cudaMemcpyHostToDevice);
@@ -11224,21 +11605,8 @@ static bool gpuSegmentScheduleInput(JNIEnv* env, int slot,
 
 static int genericHostObjectWords(long long header);
 
-// The failure path records just the reachable source and target DAG. Each
-// object is emitted once in the same word format used by CheckedValueEncoder.
-static bool gpuSegmentReportWitness(const CheckedPropertyWitness& witness, int sourceCount,
-        int heapTop) {
-    if (witness.source < 0 || witness.source >= sourceCount) return false;
-    std::vector<int> sourceRoots(gGenericVarCount);
-    if (cudaMemcpy(sourceRoots.data(), gGenericStateRoots + (size_t)witness.source * gGenericVarCount,
-            sourceRoots.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-    std::vector<int> pending = sourceRoots;
-    pending.insert(pending.end(), witness.roots, witness.roots + gGenericVarCount);
-    fprintf(stderr, "GPU_WITNESS sourceRoots");
-    for (int offset : sourceRoots) fprintf(stderr, " %d", offset);
-    fprintf(stderr, "\nGPU_WITNESS targetRoots");
-    for (int v = 0; v < gGenericVarCount; ++v) fprintf(stderr, " %d", witness.roots[v]);
-    fputc('\n', stderr);
+// Each reachable object is emitted once in CheckedValueEncoder's word format.
+static bool gpuSegmentReportReachable(std::vector<int>& pending, int heapTop) {
     std::unordered_set<int> seen;
     for (size_t i = 0; i < pending.size(); ++i) {
         const int offset = pending[i];
@@ -11263,6 +11631,41 @@ static bool gpuSegmentReportWitness(const CheckedPropertyWitness& witness, int s
             break;
         }
         for (int child = firstChild; child < words; ++child) pending.push_back((int)object[child]);
+    }
+    return true;
+}
+
+static bool gpuSegmentReportWitness(const CheckedPropertyWitness& witness, int sourceCount,
+        int heapTop) {
+    if (witness.source < 0 || witness.source >= sourceCount) return false;
+    std::vector<int> pending(gGenericVarCount);
+    if (cudaMemcpy(pending.data(), gGenericStateRoots + (size_t)witness.source * gGenericVarCount,
+            pending.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    fprintf(stderr, "GPU_WITNESS sourceRoots");
+    for (int offset : pending) fprintf(stderr, " %d", offset);
+    fprintf(stderr, "\nGPU_WITNESS targetRoots");
+    for (int v = 0; v < gGenericVarCount; ++v) fprintf(stderr, " %d", witness.roots[v]);
+    fputc('\n', stderr);
+    pending.insert(pending.end(), witness.roots, witness.roots + gGenericVarCount);
+    return gpuSegmentReportReachable(pending, heapTop);
+}
+
+static bool gpuSegmentReportFiniteStateFailure(int heapTop) {
+    if (!gFiniteStateHeap) return false;
+    FiniteStateDomainFailure failure;
+    if (cudaMemcpyFromSymbol(&failure, dFiniteStateDomainFailure, sizeof(failure)) != cudaSuccess
+            || failure.variable < 0) return false;
+    fprintf(stderr, "GPU finite state domain violation variable=%d\n", failure.variable);
+    fprintf(stderr, "GPU_WITNESS targetRoots");
+    for (int i = 0; i < gGenericVarCount; ++i) fprintf(stderr, " %d", failure.roots[i]);
+    fputc('\n', stderr);
+    try {
+        std::vector<int> pending(failure.roots, failure.roots + gGenericVarCount);
+        if (!gpuSegmentReportReachable(pending, heapTop)) {
+            fprintf(stderr, "GPU_WITNESS incomplete (device read failed)\n");
+        }
+    } catch (const std::bad_alloc&) {
+        fprintf(stderr, "GPU_WITNESS incomplete (host allocation failed)\n");
     }
     return true;
 }
@@ -11633,6 +12036,10 @@ genericResidentStepKernel<false><<<(count * tasksPerSource + threads - 1) / thre
     if (status != GPU_TLA_SUCC_STATUS_OK || overflow != 0
             || acceptedCount < 0 || acceptedCount > gGenericMaxStates
             || edgeCount < 0 || edgeCount > gGpuEdgeCapacity) {
+        if (err == cudaSuccess && gpuSegmentReportFiniteStateFailure(std::min(generatedTop, gGenericHeapWords))) {
+            gpuCsrCycleInvalid(env, "mode 4 successor is outside the finite state dictionary");
+            return false;
+        }
         if (err == cudaSuccess && fingerprintTraversalFailed(env)) return false;
         if (status == GPU_TLA_SUCC_STATUS_OK) status = GPU_TLA_SUCC_STATUS_CAPACITY_EXCEEDED;
         cudaMemcpy(gGenericStatus, &status, sizeof(int), cudaMemcpyHostToDevice);
@@ -11721,10 +12128,11 @@ genericResidentStepKernel<false><<<(count * tasksPerSource + threads - 1) / thre
     VisitedProbeCounters visitedCounters;
     if (cudaMemcpyFromSymbol(&visitedCounters, dVisitedProbeCounters, sizeof(visitedCounters)) == cudaSuccess) {
         fprintf(stderr, "VISITED_PROBE earlyHits=%llu probes=%llu cas=%llu resumed=%llu resumedPastSlot=%llu"
-                " stagedEdges=%llu targetFingerprints=%llu uncachedSourceFingerprints=%llu\n",
+                " stagedEdges=%llu targetFingerprints=%llu uncachedSourceFingerprints=%llu searches=%llu maxProbe=%llu\n",
                 visitedCounters.earlyHits, visitedCounters.probes, visitedCounters.cas,
                 visitedCounters.resumed, visitedCounters.resumedPastSlot, visitedCounters.stagedEdges,
-                visitedCounters.targetFingerprints, visitedCounters.sourceFingerprints);
+                visitedCounters.targetFingerprints, visitedCounters.sourceFingerprints,
+                visitedCounters.searches, visitedCounters.maxProbe);
     }
 #endif
     gGpuSegmentedDistinctCount += (unsigned long long) acceptedCount;
@@ -12327,6 +12735,9 @@ JNIEXPORT void JNICALL Java_tlc2_tool_gpu_GPUCheckedKernel_genericFrontierCommit
         return;
     }
     gGenericHostFrontierSize = (int) nextFrontierSize;
+#ifdef TLC_NEW_LEGACY_DIAGNOSTICS
+    reportNewLegacyTableCounters();
+#endif
     gGenericHostCurrentSize = (int) nextFrontierSize;
     gGenericDepth++;
     if (failure && strcmp(failure, "after") == 0) {

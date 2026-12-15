@@ -172,6 +172,20 @@ for resume in false true; do
 done
 printf 'PASS semantic equality and scalar domains with and without resumable probing\n'
 
+for scenario in CompositeMixedMany CrossMappingOperations; do
+    model="$models/$scenario"
+    run_case "$scenario-cpu" 0 "$model.tla" "$model.cfg" -Dtlc2.TLCGlobals.useGPU=false
+    grep -Fq '2 states generated, 1 distinct states found, 0 states left on queue.' "$out/$scenario-cpu/run.log"
+    for resume in false true; do
+        label="$scenario-resume-$resume"
+        run_case "$label" 0 "$model.tla" "$model.cfg" "${gpu[@]}" \
+            -Dtlc.gpu.checked.identity=new-legacy64 "-Dtlc.gpu.checked.visited.resume=$resume"
+        grep -Fq '2 states generated, 1 distinct states found, 0 states left on queue.' "$out/$label/run.log"
+        compare_layers "$out/$scenario-cpu/layers" "$out/$label/layers"
+    done
+    printf 'PASS %s with and without resumable probing\n' "$scenario"
+done
+
 probe="$models/VisitedProbe.tla"
 for scenario in InitialInvariant SuccessorInvariant Deadlock VisitedAction VisitedLiveness VisitedLivenessViolation; do
     case "$scenario" in

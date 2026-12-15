@@ -324,10 +324,16 @@
             if (a.kind != 0 || operand < 0 || operand > 0x00ffffffLL) {
                 return GPU_TLA_IR_STATUS_TYPE_ERROR;
             }
-            if (!gpuTlaPush(stack, &sp, gpuTlaBoolSlot(
-                    gpuTlaTag(gpuTlaHeader(a.ref)) == GPU_TLA_TAG_RECORD
-                    && gpuTlaArity(gpuTlaHeader(a.ref)) == (int) operand))) {
-                return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
+            {
+                const auto header = gpuTlaHeader(a.ref);
+                const int tag = gpuTlaTag(header);
+                const bool record = tag == GPU_TLA_TAG_RECORD
+                        || (dSemanticIdentityMode == GPU_IDENTITY_NEW_LEGACY64
+                            && ((tag == GPU_TLA_TAG_FCN_RCD && gpuTlaAux(header) == GPU_TLA_FCN_DOMAIN_EXPLICIT)
+                                || (tag == GPU_TLA_TAG_TUPLE && operand == 0)));
+                if (!gpuTlaPush(stack, &sp, gpuTlaBoolSlot(record && gpuTlaArity(header) == (int)operand))) {
+                    return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
+                }
             }
             pc += 2;
             break;
@@ -337,18 +343,9 @@
             }
             if (a.kind != 0 || b.kind != 0) return GPU_TLA_IR_STATUS_TYPE_ERROR;
             {
-                bool member = false;
-                if (gpuTlaTag(gpuTlaHeader(a.ref)) == GPU_TLA_TAG_RECORD) {
-                    const int arity = gpuTlaArity(gpuTlaHeader(a.ref));
-                    for (int i = 0; i < arity; i++) {
-                        if (gpuTlaPayload(a.ref, i) != operand) continue;
-                        GpuTlaValueRef value;
-                        value.heap = a.ref.heap;
-                        value.offset = (int) gpuTlaPayload(a.ref, arity + i);
-                        member = gpuTlaMember(value, b.ref);
-                        break;
-                    }
-                }
+                GpuTlaValueRef value;
+                const bool member = gpuTlaRecordSelectByField(a.ref, operand, &value)
+                        && gpuTlaMember(value, b.ref);
                 if (!gpuTlaPush(stack, &sp, gpuTlaBoolSlot(member))) {
                     return GPU_TLA_IR_STATUS_STACK_OVERFLOW;
                 }
@@ -658,7 +655,9 @@
             if (!gpuTlaAllocWords(heap, heapTop, heapWords, 1 + (int) total, &setOffset)) {
                 return GPU_TLA_IR_STATUS_HEAP_OVERFLOW;
             }
-            heap[setOffset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, (int) total, 0U);
+            // Cartesian tuples differ in at least one position because
+            // each input domain was prepared before enumeration.
+            heap[setOffset] = gpuTlaMakeHeader(GPU_TLA_TAG_SET_ENUM, (int) total, gpuTlaProvenUniqueSetAux());
             for (int combo = 0; combo < (int) total; combo++) {
                 int elems[32];
                 int q = combo;
@@ -792,7 +791,7 @@
             if (a.kind != 0) return GPU_TLA_IR_STATUS_TYPE_ERROR;
             {
                 int cardinality = 0;
-                if (!gpuTlaEnumSize(a.ref, &cardinality)) return GPU_TLA_IR_STATUS_TYPE_ERROR;
+                if (!gpuTlaSetCardinality(a.ref, &cardinality)) return GPU_TLA_IR_STATUS_TYPE_ERROR;
                 const int resultStatus = gpuTlaPushIntResult(stack, &sp, cardinality,
                         heap, heapTop, heapWords);
                 if (resultStatus != GPU_TLA_IR_STATUS_OK) return resultStatus;
@@ -1224,6 +1223,10 @@
             }
 #endif
             if (!gpuTlaPop(stack, &sp, &a)) return GPU_TLA_IR_STATUS_STACK_UNDERFLOW;
+            if (requireValue) {
+                const int status = gpuTlaMaterializeSlot(&a, heap, heapTop, heapWords);
+                if (status != GPU_TLA_IR_STATUS_OK) return status;
+            }
             if (a.kind == 0) {
                 *outOffset = a.ref.offset;
                 if (outFingerprint != NULL) {
